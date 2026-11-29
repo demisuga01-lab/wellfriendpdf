@@ -9,6 +9,7 @@
 
 pub mod annotations;
 pub mod apply;
+pub mod batch;
 pub mod content_objects;
 pub mod delta;
 pub mod error;
@@ -26,6 +27,7 @@ pub mod protocol;
 pub mod restyle;
 pub mod text_layer;
 mod text_fonts;
+pub mod text_range;
 mod scratch;
 pub mod windows;
 

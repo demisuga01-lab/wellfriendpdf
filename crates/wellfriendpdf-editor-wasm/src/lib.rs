@@ -154,6 +154,14 @@ impl PdfEditorSession {
         serde_json::to_string(&objects).map_err(js_err)
     }
 
+    /// The page's annotations: `{page, annotations: [...]}` with each
+    /// annotation's reference, kind, geometry, style, text and lock state.
+    #[wasm_bindgen(js_name = pageAnnotations)]
+    pub fn page_annotations(&self, page: u32) -> Result<String, JsValue> {
+        let annotations = wellfriendpdf_editor::annotations::page_annotations(&self.bytes, page).map_err(editor_err)?;
+        serde_json::to_string(&annotations).map_err(js_err)
+    }
+
     /// Make a library font available to added text and substitutions.
     #[wasm_bindgen(js_name = registerFont)]
     pub fn register_font(&mut self, id: &str, bytes: &[u8]) -> bool {

@@ -47,6 +47,13 @@ pub struct OperationReport {
     /// The two parts of text continued on the next page, for the text check.
     #[serde(skip)]
     pub continued: Option<crate::overflow::Continued>,
+    /// The annotation an `addAnnotation` created or an `editAnnotation`
+    /// edited (`{number, generation}`; `null` when the edit deleted it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<serde_json::Value>,
+    /// A batch's reports, one per operation in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<OperationReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -465,9 +472,12 @@ pub fn apply_operation(
             label,
             color,
             author,
+            opacity,
+            line_width,
+            blend,
         } => {
             report.changed_region = Some(bounds(rect));
-            crate::annotations::add_annotation(
+            let (out, id) = crate::annotations::add_annotation(
                 input,
                 *page,
                 *kind,
@@ -478,7 +488,50 @@ pub fn apply_operation(
                 label.as_deref(),
                 color,
                 author.as_deref(),
-            )?
+                *opacity,
+                *line_width,
+                *blend,
+            )?;
+            report.annotation = Some(json!({ "number": id.0, "generation": id.1 }));
+            out
+        }
+        EditorOperation::EditAnnotation { page, annotation, edit } => {
+            let (out, kept, region) = crate::annotations::edit_annotation(input, *page, *annotation, edit, allow, &mut report.notes)?;
+            report.annotation = Some(match kept {
+                Some(id) => json!({ "number": id.0, "generation": id.1 }),
+                None => serde_json::Value::Null,
+            });
+            report.changed_region = Some(region);
+            out
+        }
+        EditorOperation::Batch { operations } => {
+            crate::batch::apply_batch(input, operations, fonts, allow, &mut report)?
+        }
+        EditorOperation::RestyleTextRange {
+            page,
+            start,
+            end,
+            expected,
+            font,
+            size,
+            color,
+            bold,
+            italic,
+            underline,
+        } => {
+            let restyle = crate::text_range::RangeStyle {
+                page: *page,
+                start: *start,
+                end: *end,
+                expected,
+                font: font.as_deref(),
+                size: *size,
+                color: color.clone(),
+                bold: *bold,
+                italic: *italic,
+                underline: underline.unwrap_or(false),
+            };
+            crate::text_range::restyle_range(input, &restyle, fonts, &mut report)?
         }
         EditorOperation::AddTextLayer { page, lines, font } => {
             crate::text_layer::add_text_layer(input, *page, lines, font.as_deref(), fonts, &mut report)?

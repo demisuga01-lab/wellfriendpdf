@@ -140,15 +140,57 @@ pub struct SpotColor {
 
 /// A page annotation kind the editor adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum AnnotationKind {
     Highlight,
     Underline,
     Strikeout,
     Note,
     Ink,
+    /// A freehand highlighter: an Ink annotation stroked with round caps and
+    /// joins in Multiply blend (defaults: opacity 0.4, 14 pt, yellow).
+    HighlightInk,
     Stamp,
 }
+
+/// How an added annotation's appearance composites with the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Blend {
+    Normal,
+    Multiply,
+}
+
+/// What `editAnnotation` does to one annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AnnotationEdit {
+    /// Move by `(dx, dy)` points.
+    Move { dx: f64, dy: f64 },
+    /// Fit the annotation (ink, quads and appearance) into `rect`.
+    Resize { rect: Rect },
+    /// Change any of colour, opacity and line width.
+    #[serde(rename_all = "camelCase")]
+    Style {
+        #[serde(default)]
+        color: Option<Rgb>,
+        #[serde(default)]
+        opacity: Option<f64>,
+        #[serde(default)]
+        line_width: Option<f64>,
+    },
+    /// Set the annotation's text (a note's comment).
+    Contents { text: String },
+    Delete,
+    /// Remove what lies within `radius` of the eraser `path`: the covered
+    /// parts of ink and highlighter strokes (strokes are split), the covered
+    /// horizontal span of each highlight, underline and strike-out quad
+    /// (quads are split). An annotation with nothing left is deleted.
+    Erase { path: Vec<[f64; 2]>, radius: f64 },
+}
+
+pub const MAX_BATCH_OPERATIONS: usize = 200;
+pub const MAX_ERASER_POINTS: usize = 2_000;
 
 /// A normalised crop of an image placement (fractions of the image).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -449,9 +491,60 @@ pub enum EditorOperation {
         contents: Option<String>,
         #[serde(default)]
         label: Option<String>,
+        /// Defaults to yellow.
+        #[serde(default = "yellow")]
         color: Rgb,
         #[serde(default)]
         author: Option<String>,
+        /// Constant opacity, 0 to 1 (highlighter default 0.4, else 1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opacity: Option<f64>,
+        /// Stroke width in points (ink 2, highlighter 14; the line of an
+        /// underline or strike-out follows the text height by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_width: Option<f64>,
+        /// Compositing (highlight and highlighter default to multiply).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blend: Option<Blend>,
+    },
+    /// Move, resize, restyle, re-word, delete or partly erase an existing
+    /// annotation of `page` (any annotation, not only the editor's own).
+    /// Appearances are regenerated for the kinds the editor draws. A signed
+    /// signature field is refused unless the signature may be invalidated.
+    #[serde(rename_all = "camelCase")]
+    EditAnnotation {
+        page: u32,
+        annotation: wellfriend_pdf_edit::PdfObjectId,
+        edit: AnnotationEdit,
+    },
+    /// Several operations applied in order as one (one history step, one
+    /// delta). Every selector and text range inside names the page as it was
+    /// before the batch: each is carried through the earlier operations.
+    #[serde(rename_all = "camelCase")]
+    Batch { operations: Vec<EditorOperation> },
+    /// Style only the characters `[start, end)` of the page's layout text
+    /// (the range may span lines and paragraphs); everything outside the
+    /// range stays exactly in place. Colour and underline keep the glyphs;
+    /// a font, size, bold or italic change sets the range again in the
+    /// library face at the same baseline positions.
+    #[serde(rename_all = "camelCase")]
+    RestyleTextRange {
+        page: u32,
+        start: usize,
+        end: usize,
+        expected: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<Rgb>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        underline: Option<bool>,
     },
     /// An invisible OCR text layer (rendering mode 3) over a scanned page:
     /// each line at one size filling its box, each word scaled to its box
@@ -511,6 +604,10 @@ fn white() -> Rgb {
 fn black() -> Rgb {
     Rgb::BLACK
 }
+/// The default annotation colour (a highlighter yellow).
+pub fn yellow() -> Rgb {
+    Rgb::rgb(1.0, 0.9, 0.2)
+}
 
 impl EditorOperation {
     pub fn name(&self) -> &'static str {
@@ -542,6 +639,9 @@ impl EditorOperation {
             Self::SetFormField { .. } => "setFormField",
             Self::AddTextLayer { .. } => "addTextLayer",
             Self::ConvertOcrText { .. } => "convertOcrText",
+            Self::EditAnnotation { .. } => "editAnnotation",
+            Self::Batch { .. } => "batch",
+            Self::RestyleTextRange { .. } => "restyleTextRange",
         }
     }
 
@@ -552,6 +652,14 @@ impl EditorOperation {
             self,
             Self::DeletePage { .. } | Self::MovePage { .. } | Self::InsertBlankPage { .. } | Self::InsertPages { .. }
         )
+    }
+
+    /// The highest page the operation (or any operation of a batch) edits.
+    pub fn max_page(&self) -> u32 {
+        match self {
+            Self::Batch { operations } => operations.iter().map(EditorOperation::max_page).max().unwrap_or(0),
+            other => other.page(),
+        }
     }
 
     /// The 1-based page the operation edits.
@@ -571,7 +679,10 @@ impl EditorOperation {
             | Self::MovePage { page, .. }
             | Self::AddAnnotation { page, .. }
             | Self::AddTextLayer { page, .. }
-            | Self::ConvertOcrText { page, .. } => *page,
+            | Self::ConvertOcrText { page, .. }
+            | Self::EditAnnotation { page, .. }
+            | Self::RestyleTextRange { page, .. } => *page,
+            Self::Batch { operations } => operations.first().map_or(0, EditorOperation::page),
             Self::InsertBlankPage { after, .. } | Self::InsertPages { after, .. } => after + 1,
             Self::TransformImage { selector, .. }
             | Self::DeleteImage { selector }
@@ -701,6 +812,23 @@ fn text(value: &str, allow_empty: bool) -> Result<(), EditorError> {
     Ok(())
 }
 
+fn opacity(value: f64) -> Result<(), EditorError> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(invalid("opacity must be within 0..1"))
+    }
+}
+
+/// An annotation stroke width: positive, at most 100 pt.
+fn stroke_width(value: f64) -> Result<(), EditorError> {
+    if value.is_finite() && value > 0.0 && value <= 100.0 {
+        Ok(())
+    } else {
+        Err(invalid("line width must be within 0..100 pt and positive"))
+    }
+}
+
 fn line_width(value: f64) -> Result<(), EditorError> {
     if value.is_finite() && (0.0..=100.0).contains(&value) {
         Ok(())
@@ -788,7 +916,15 @@ impl OperationList {
                 self.version
             )));
         }
-        if self.operations.len() > MAX_OPERATIONS {
+        let total: usize = self
+            .operations
+            .iter()
+            .map(|operation| match operation {
+                EditorOperation::Batch { operations } => operations.len().max(1),
+                _ => 1,
+            })
+            .sum();
+        if total > MAX_OPERATIONS {
             return Err(invalid(format!(
                 "at most {MAX_OPERATIONS} operations per save"
             )));
@@ -1103,11 +1239,20 @@ pub fn validate_operation(
             label,
             color: c,
             author,
+            opacity: alpha,
+            line_width: width,
+            ..
         } => {
             page(*p)?;
             rect(r)?;
             color(c)?;
             rgb_only(c)?;
+            if let Some(alpha) = alpha {
+                opacity(*alpha)?;
+            }
+            if let Some(width) = width {
+                stroke_width(*width)?;
+            }
             for value in [contents, label, author].into_iter().flatten() {
                 text(value, true)?;
                 if value.chars().count() > 4_000 {
@@ -1134,6 +1279,9 @@ pub fn validate_operation(
                 AnnotationKind::Ink if ink.iter().all(|stroke| stroke.len() < 2) => {
                     return Err(invalid("ink needs a stroke of two or more points"));
                 }
+                AnnotationKind::HighlightInk if ink.iter().all(Vec::is_empty) => {
+                    return Err(invalid("a highlighter stroke needs at least one point"));
+                }
                 AnnotationKind::Stamp if label.as_deref().is_none_or(|l| l.trim().is_empty()) => {
                     return Err(invalid("a stamp needs a label"));
                 }
@@ -1153,6 +1301,94 @@ pub fn validate_operation(
                 return Err(invalid("field names are 1-512 printable characters"));
             }
             text(value, true)?;
+        }
+        EditorOperation::EditAnnotation { page: p, annotation, edit } => {
+            page(*p)?;
+            if annotation.number == 0 {
+                return Err(invalid("annotation must be an object reference"));
+            }
+            match edit {
+                AnnotationEdit::Move { dx, dy } => {
+                    finite(*dx, "dx")?;
+                    finite(*dy, "dy")?;
+                }
+                AnnotationEdit::Resize { rect: r } => rect(r)?,
+                AnnotationEdit::Style { color: c, opacity: alpha, line_width: width } => {
+                    if c.is_none() && alpha.is_none() && width.is_none() {
+                        return Err(invalid("a style edit sets a colour, an opacity or a line width"));
+                    }
+                    if let Some(c) = c {
+                        color(c)?;
+                        rgb_only(c)?;
+                    }
+                    if let Some(alpha) = alpha {
+                        opacity(*alpha)?;
+                    }
+                    if let Some(width) = width {
+                        stroke_width(*width)?;
+                    }
+                }
+                AnnotationEdit::Contents { text: t } => {
+                    text(t, true)?;
+                    if t.chars().count() > 4_000 {
+                        return Err(invalid("annotation text is limited to 4000 characters"));
+                    }
+                }
+                AnnotationEdit::Delete => {}
+                AnnotationEdit::Erase { path, radius } => {
+                    if path.is_empty() || path.len() > MAX_ERASER_POINTS {
+                        return Err(invalid(format!("an eraser path has 1 to {MAX_ERASER_POINTS} points")));
+                    }
+                    for p in path {
+                        point(*p)?;
+                    }
+                    if !radius.is_finite() || *radius <= 0.0 || *radius > 500.0 {
+                        return Err(invalid("the eraser radius must be within 0..500 pt"));
+                    }
+                }
+            }
+        }
+        EditorOperation::Batch { operations } => {
+            if operations.is_empty() || operations.len() > MAX_BATCH_OPERATIONS {
+                return Err(invalid(format!("a batch holds 1 to {MAX_BATCH_OPERATIONS} operations")));
+            }
+            for (index, inner) in operations.iter().enumerate() {
+                if matches!(inner, EditorOperation::Batch { .. }) || inner.restructures_pages() {
+                    return Err(invalid("a batch cannot hold another batch or delete, move or insert pages").at(index));
+                }
+                validate_operation(inner, image_bytes).map_err(|error| error.at(index))?;
+            }
+        }
+        EditorOperation::RestyleTextRange {
+            page: p,
+            start,
+            end,
+            expected,
+            font,
+            size,
+            color: c,
+            bold,
+            italic,
+            underline,
+        } => {
+            page(*p)?;
+            if start >= end || end - start > MAX_TEXT_CHARS || expected.chars().count() != end - start {
+                return Err(invalid("expected must be the exact, non-empty text of [start, end)"));
+            }
+            if let Some(font) = font {
+                font_id(font)?;
+            }
+            if let Some(size) = size {
+                if !size.is_finite() || !(1.0..=500.0).contains(size) {
+                    return Err(invalid("font size must be within 1..500 pt"));
+                }
+            }
+            if let Some(c) = c {
+                color(c)?;
+            }
+            if font.is_none() && size.is_none() && c.is_none() && bold.is_none() && italic.is_none() && underline.is_none() {
+                return Err(invalid("a range restyle sets at least one of font, size, color, bold, italic and underline"));
+            }
         }
     }
     if *image_bytes > MAX_TOTAL_IMAGE_BYTES {
