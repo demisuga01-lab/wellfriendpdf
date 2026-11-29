@@ -154,6 +154,15 @@ impl PdfEditorSession {
         serde_json::to_string(&objects).map_err(js_err)
     }
 
+    /// The signature fields drawn on the pages, as JSON
+    /// `[{name, page, rect: [x0, y0, x1, y1], signed}]` (QF-9121): the editor
+    /// badges signed fields and offers empty ones for signing.
+    #[wasm_bindgen(js_name = signatureFields)]
+    pub fn signature_fields(&self) -> Result<String, JsValue> {
+        let fields = wellfriendpdf_editor::signature_fields::signature_fields(&self.bytes).map_err(editor_err)?;
+        serde_json::to_string(&fields).map_err(js_err)
+    }
+
     /// Make a library font available to added text and substitutions.
     #[wasm_bindgen(js_name = registerFont)]
     pub fn register_font(&mut self, id: &str, bytes: &[u8]) -> bool {

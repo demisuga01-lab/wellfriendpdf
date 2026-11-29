@@ -20,6 +20,7 @@ pub mod objects;
 pub mod ops;
 pub mod overflow;
 pub mod overlay;
+pub mod signature_fields;
 pub mod pages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
