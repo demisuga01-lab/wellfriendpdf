@@ -154,6 +154,15 @@ impl PdfEditorSession {
         serde_json::to_string(&objects).map_err(js_err)
     }
 
+    /// Regions of a page found on its rendering (text lines, text blocks,
+    /// pictures and rules), for scanned and raster pages:
+    /// `{page, scanned, background, regions: [{id, kind, box, ink, image, parent?}], dpi}`.
+    #[wasm_bindgen(js_name = pageRegions)]
+    pub fn page_regions(&mut self, page: usize, dpi: Option<u32>) -> Result<String, JsValue> {
+        let regions = wellfriendpdf_editor::regions::page_regions(&self.engine, &mut self.cache, page, dpi).map_err(editor_err)?;
+        serde_json::to_string(&regions).map_err(js_err)
+    }
+
     /// Make a library font available to added text and substitutions.
     #[wasm_bindgen(js_name = registerFont)]
     pub fn register_font(&mut self, id: &str, bytes: &[u8]) -> bool {
@@ -265,4 +274,12 @@ pub fn inserted_windows(pdf: &[u8], pages_json: &str) -> Result<js_sys::Array, J
         out.push(&js_sys::Uint8Array::from(window.as_slice()));
     }
     Ok(out)
+}
+
+/// An image (JPEG, PNG, WebP, GIF, BMP or TIFF) as a one-page PDF whose page
+/// is the image's pixel size in points: `renderPage(1, 72)` gives back the
+/// image's pixels.
+#[wasm_bindgen(js_name = imageDocument)]
+pub fn image_document(bytes: &[u8], mime_type: &str) -> Result<Vec<u8>, JsValue> {
+    wellfriendpdf_editor::image_document::image_document(bytes, mime_type).map_err(editor_err)
 }

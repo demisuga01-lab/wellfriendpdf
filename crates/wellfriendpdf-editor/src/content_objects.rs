@@ -317,6 +317,13 @@ pub enum ObjectAction<'a> {
         size: Option<f64>,
         color: Option<&'a Rgb>,
     },
+    /// Lift the pixels of an image under `rect` into an image object of
+    /// their own at the same place, painting the paper colour under them
+    /// (`liftRegion`, see [`crate::lift`]).
+    Lift {
+        rect: &'a crate::ops::Rect,
+        fill: &'a crate::lift::LiftFill,
+    },
 }
 
 /// What an applied object edit did.
@@ -326,6 +333,8 @@ pub struct ObjectOutcome {
     pub changed: [f64; 4],
     pub notes: Vec<String>,
     pub fonts_added: Vec<String>,
+    /// The image XObject a lift created.
+    pub lifted: Option<ObjectId>,
 }
 
 // ---- matrices ----
@@ -2596,6 +2605,46 @@ pub fn edit_object_with(input: &[u8], selector: &ContentObjectSelector, action: 
                     vec![Splice { start, end: end + 1, operations: ops }]
                 }
             }
+        }
+        ObjectAction::Lift { rect, fill } => {
+            let matrix = object.matrix.ok_or_else(|| refused("only raster images can be lifted"))?;
+            let inline = match object.selector.kind {
+                ContentObjectKind::Image => None,
+                ContentObjectKind::InlineImage => match range.first().and_then(|o| o.operands.first()) {
+                    Some(Object::Stream(stream)) => Some(stream.clone()),
+                    _ => return Err(stale()),
+                },
+                _ => return Err(refused("only raster images can be lifted; select a scanned or photographed area")),
+            };
+            let image = object.image_object.as_ref().map(|id| (id.number, id.generation));
+            let lifted = crate::lift::lift(&mut document, input, selector.page_number, matrix, image, inline.as_ref(), rect, fill)?;
+            let mut resources = if last_is_page {
+                own_resources(&mut document, last_id, true)?
+            } else {
+                let own = own_resources(&mut document, last_id, false)?;
+                if own.is_empty() { fallback_resources.clone().unwrap_or_default() } else { own }
+            };
+            let name = fresh_name(&document, &resources, b"XObject", "WFlift");
+            add_resource(&mut resources, &document, b"XObject", &name, lifted.image);
+            let underlay_name = match &lifted.underlay {
+                crate::lift::Underlay::Image(id) | crate::lift::Underlay::Cleared(id) => {
+                    let paper = fresh_name(&document, &resources, b"XObject", "WFpaper");
+                    add_resource(&mut resources, &document, b"XObject", &paper, *id);
+                    Some(paper)
+                }
+                _ => None,
+            };
+            set_resources(&mut document, last_id, resources)?;
+            let mut operations = range.clone();
+            if let (crate::lift::Underlay::Cleared(_), Some(cleared)) = (&lifted.underlay, &underlay_name) {
+                // The source stencil is drawn from its copy without the area.
+                operations[0] = op("Do", vec![Object::Name(cleared.clone().into_bytes())]);
+            }
+            operations.extend(crate::lift::operators(&lifted, name.as_bytes(), underlay_name.as_deref().map(str::as_bytes))?);
+            outcome.changed = lifted.changed;
+            outcome.lifted = Some(lifted.image);
+            outcome.notes.push("The area is now its own image object; the page looks the same.".into());
+            vec![Splice { start, end: end + 1, operations }]
         }
     };
 

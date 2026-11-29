@@ -488,6 +488,22 @@ pub enum EditorOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<u32>,
     },
+    /// Turn the raster pixels under `rect` into an image object of their
+    /// own at exactly the same place, the area under it painted with `fill`
+    /// (`"auto"`: the paper colour measured around it). The page looks the
+    /// same; the region can then be moved, resized or deleted. `edit` is
+    /// applied to the lifted object in the same operation (one undo step);
+    /// the report's `object` is the lifted object's selector (`null` once
+    /// `edit` deleted it). See [`crate::lift`].
+    #[serde(rename_all = "camelCase")]
+    LiftRegion {
+        page: u32,
+        rect: Rect,
+        #[serde(default)]
+        fill: crate::lift::LiftFill,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit: Option<ObjectEdit>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -542,6 +558,7 @@ impl EditorOperation {
             Self::SetFormField { .. } => "setFormField",
             Self::AddTextLayer { .. } => "addTextLayer",
             Self::ConvertOcrText { .. } => "convertOcrText",
+            Self::LiftRegion { .. } => "liftRegion",
         }
     }
 
@@ -571,7 +588,8 @@ impl EditorOperation {
             | Self::MovePage { page, .. }
             | Self::AddAnnotation { page, .. }
             | Self::AddTextLayer { page, .. }
-            | Self::ConvertOcrText { page, .. } => *page,
+            | Self::ConvertOcrText { page, .. }
+            | Self::LiftRegion { page, .. } => *page,
             Self::InsertBlankPage { after, .. } | Self::InsertPages { after, .. } => after + 1,
             Self::TransformImage { selector, .. }
             | Self::DeleteImage { selector }
@@ -600,6 +618,25 @@ fn object_selector(selector: &ContentObjectSelector) -> Result<(), EditorError> 
         || selector.forms.iter().any(|step| step.name.is_empty() || step.name.len() > 127 || step.name.chars().any(|c| c.is_control()))
     {
         return Err(invalid("the object's form path is malformed"));
+    }
+    Ok(())
+}
+
+fn object_edit(edit: &ObjectEdit) -> Result<(), EditorError> {
+    match edit {
+        ObjectEdit::Transform { matrix: m } => matrix(m)?,
+        ObjectEdit::Delete | ObjectEdit::BringToFront | ObjectEdit::SendToBack => {}
+        ObjectEdit::Recolor { fill, stroke } => {
+            if fill.is_none() && stroke.is_none() {
+                return Err(invalid("a recolour needs a fill or stroke colour"));
+            }
+            for c in [fill, stroke].into_iter().flatten() {
+                color(c)?;
+                if c.spot().is_some() {
+                    return Err(invalid("recolour takes RGB or CMYK colours"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -845,21 +882,7 @@ pub fn validate_operation(
         }
         EditorOperation::EditObject { selector, edit } => {
             object_selector(selector)?;
-            match edit {
-                ObjectEdit::Transform { matrix: m } => matrix(m)?,
-                ObjectEdit::Delete | ObjectEdit::BringToFront | ObjectEdit::SendToBack => {}
-                ObjectEdit::Recolor { fill, stroke } => {
-                    if fill.is_none() && stroke.is_none() {
-                        return Err(invalid("a recolour needs a fill or stroke colour"));
-                    }
-                    for c in [fill, stroke].into_iter().flatten() {
-                        color(c)?;
-                        if c.spot().is_some() {
-                            return Err(invalid("recolour takes RGB or CMYK colours"));
-                        }
-                    }
-                }
-            }
+            object_edit(edit)?;
         }
         EditorOperation::EditObjectText { selector, text: t, expected, font, fallback_font } => {
             object_selector(selector)?;
@@ -1144,6 +1167,19 @@ pub fn validate_operation(
         | EditorOperation::ConvertOcrText { page: p, lines, font } => {
             page(*p)?;
             crate::text_layer::validate(lines, font.as_deref())?;
+        }
+        EditorOperation::LiftRegion { page: p, rect: r, fill, edit } => {
+            page(*p)?;
+            rect(r)?;
+            if let crate::lift::LiftFill::Paint(c) = fill {
+                color(c)?;
+                if c.spot().is_some() {
+                    return Err(invalid("the paper colour takes RGB or CMYK colours"));
+                }
+            }
+            if let Some(edit) = edit {
+                object_edit(edit)?;
+            }
         }
         EditorOperation::SetFormField { name, value, page: on, .. } => {
             if let Some(on) = on {

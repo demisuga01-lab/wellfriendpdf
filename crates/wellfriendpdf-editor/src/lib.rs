@@ -16,11 +16,14 @@ pub mod fonts;
 mod flow;
 mod forms;
 pub mod images;
+pub mod image_document;
+pub mod lift;
 pub mod objects;
 pub mod ops;
 pub mod overflow;
 pub mod overlay;
 pub mod pages;
+pub mod regions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
 pub mod restyle;

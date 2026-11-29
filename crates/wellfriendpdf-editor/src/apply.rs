@@ -47,6 +47,10 @@ pub struct OperationReport {
     /// The two parts of text continued on the next page, for the text check.
     #[serde(skip)]
     pub continued: Option<crate::overflow::Continued>,
+    /// The object an operation created (`liftRegion`): its selector, or
+    /// `null` when the operation's own edit deleted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<Option<crate::content_objects::ContentObjectSelector>>,
 }
 
 #[derive(Debug, Clone)]
@@ -485,6 +489,9 @@ pub fn apply_operation(
         }
         EditorOperation::ConvertOcrText { page, lines, font } => {
             crate::text_layer::convert_ocr_text(input, *page, lines, font.as_deref(), fonts, &mut report)?
+        }
+        EditorOperation::LiftRegion { page, rect, fill, edit } => {
+            crate::lift::lift_region(input, *page, rect, fill, edit.as_ref(), fonts, &mut report)?
         }
         EditorOperation::SetFormField { name, value, kind, .. } => {
             let mut editor = PdfEditor::open_bytes(input.to_vec())?;

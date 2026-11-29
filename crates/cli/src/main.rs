@@ -645,6 +645,12 @@ enum Commands {
     /// image/vector objects, added text/images/shapes/links, redactions) read
     /// as JSON on stdin and print one JSON envelope. Exit code 2 means refused.
     PdfEditorApply,
+    /// Document editor: regions of a page found on its rendering (text lines,
+    /// text blocks, pictures, rules) for scanned and raster pages, as JSON
+    PageRegions(PageRegionsArgs),
+    /// Document editor: an image (JPEG, PNG, WebP, GIF, BMP, TIFF) as a
+    /// one-page PDF whose page is the image's pixel size (1 px = 1 pt)
+    ImageDocument(ImageDocumentArgs),
     /// Interactive editor: page count and sizes of a document (JSON command
     /// `{input_path}` on stdin), read lazily for large files.
     PdfEditorIndex,
@@ -4099,6 +4105,33 @@ struct TextLayoutArgs {
 }
 
 #[derive(Parser)]
+struct PageRegionsArgs {
+    /// Path to the PDF file
+    pdf: PathBuf,
+    /// Page number (1-based)
+    #[arg(short, long, default_value = "1")]
+    page: usize,
+    /// Analysis resolution (default 72)
+    #[arg(long)]
+    dpi: Option<u32>,
+    /// Password for an encrypted PDF (the empty user password is tried automatically)
+    #[arg(long)]
+    password: Option<String>,
+}
+
+#[derive(Parser)]
+struct ImageDocumentArgs {
+    /// Path to the image
+    image: PathBuf,
+    /// Output PDF path
+    #[arg(short, long)]
+    output: PathBuf,
+    /// The image's media type (the file's signature decides when it is known)
+    #[arg(long, default_value = "")]
+    mime_type: String,
+}
+
+#[derive(Parser)]
 struct DetachArgs {
     /// Path to the PDF file
     pdf: PathBuf,
@@ -4844,6 +4877,8 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
         Commands::Fonts(args) => run_fonts(args),
         Commands::InstalledFonts(args) => run_installed_fonts(args),
         Commands::TextLayout(args) => run_text_layout(args),
+        Commands::PageRegions(args) => run_page_regions(args),
+        Commands::ImageDocument(args) => run_image_document(args),
         Commands::Detach(args) => run_detach(args),
         Commands::ToHtml(args) => run_to_html(args),
         Commands::VerifySig(args) => run_verify_sig(args, SignatureCliMode::LegacyInspect),
@@ -13642,6 +13677,23 @@ fn run_installed_fonts(args: InstalledFontsArgs) -> Result<(), Box<dyn Error>> {
             covering.map_or("none".to_string(), |face| face.post_script_name)
         );
     }
+    Ok(())
+}
+
+fn run_page_regions(args: PageRegionsArgs) -> Result<(), Box<dyn Error>> {
+    let engine = open_engine(&args.pdf, &args.password)?;
+    let mut cache = wellfriendpdf_engine::RenderDocumentCache::new();
+    let regions = wellfriendpdf_editor::regions::page_regions(&engine, &mut cache, args.page, args.dpi)
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    println!("{}", serde_json::to_string_pretty(&regions)?);
+    Ok(())
+}
+
+fn run_image_document(args: ImageDocumentArgs) -> Result<(), Box<dyn Error>> {
+    let bytes = std::fs::read(&args.image)?;
+    let pdf = wellfriendpdf_editor::image_document::image_document(&bytes, &args.mime_type)
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    std::fs::write(&args.output, pdf)?;
     Ok(())
 }
 

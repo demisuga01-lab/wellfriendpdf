@@ -370,6 +370,8 @@ fn every_operation() -> Vec<(&'static str, Vec<u8>, EditorOperation)> {
         ("setFormField", FORM.to_vec(), op(json!({ "op": "setFormField", "name": field.name, "value": "Asha Rao" }))),
         ("addTextLayer", r(&report), op(json!({ "op": "addTextLayer", "page": 1, "lines": line }))),
         ("convertOcrText", r(&report), op(json!({ "op": "convertOcrText", "page": 1, "lines": line }))),
+        ("liftRegion", r(&report), op(json!({ "op": "liftRegion", "page": 1, "rect": { "x": 330.0, "y": 420.0, "width": 60.0, "height": 45.0 }, "fill": "auto" }))),
+        ("liftRegion", r(&report), op(json!({ "op": "liftRegion", "page": 1, "rect": { "x": 330.0, "y": 420.0, "width": 60.0, "height": 45.0 }, "fill": { "r": 1.0, "g": 1.0, "b": 1.0 }, "edit": { "kind": "transform", "matrix": { "a": 1, "b": 0, "c": 0, "d": 1, "e": -200, "f": -300 } } }))),
     ]
 }
 
@@ -390,7 +392,7 @@ fn every_operation_kind_has_an_exact_object_level_inverse() {
         "replaceText", "transformImage", "deleteImage", "replaceImage", "editVector", "editObject", "addText", "addImage",
         "addShape", "addLine", "addWhiteout", "addLink", "redact", "restyleText", "cropImage", "setImageOpacity", "rotatePage",
         "deletePage", "movePage", "insertBlankPage", "insertPages", "addAnnotation", "setFormField", "addTextLayer", "convertOcrText",
-        "editObjectText", "replaceObjectWithText",
+        "editObjectText", "replaceObjectWithText", "liftRegion", "liftRegion",
     ]
     .to_vec();
     expected.sort_unstable();
