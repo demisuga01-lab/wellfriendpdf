@@ -481,7 +481,9 @@ pub(crate) fn continue_on_next_page(
         _ => drawn,
     };
     let layout = crate::overlay::layout(&moved, page)?;
-    if layout.text != after.text {
+    // Word spaces read from positions may differ once lines move.
+    let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if letters(&layout.text) != letters(&after.text) {
         return Err(EditorError::new(
             "EDITOR_TEXT_LAYOUT_FAILED",
             "moving the next page's column text down changed it",
@@ -604,7 +606,32 @@ pub(crate) fn ensure_kept(
             }
         }
         None => {
-            if !contains(&after.text, &requested) {
+            // Every line of the edited paragraphs is on the page (a line that
+            // was set again, such as shaped text re-set whole, may now be
+            // drawn after the others, so the paragraph need not read in one
+            // piece).
+            let lines_kept = || match operation {
+                EditorOperation::ReplaceText { start, end, text, .. } => {
+                    let (start, end) = (*start, *end);
+                    let touched = before
+                        .paragraphs
+                        .iter()
+                        .filter(|p| (p.range[0] < end && p.range[1] > start) || (p.range[0] <= start && start <= p.range[1]));
+                    touched.flat_map(|p| before.lines[p.lines[0]..p.lines[1]].iter()).all(|line| {
+                        let [a, b] = line.range;
+                        let expected = if a <= start && end <= b {
+                            format!("{}{}{}", before.text_in([a, start]), text, before.text_in([end, b]))
+                        } else if b <= start || a >= end {
+                            before.text_in([a, b])
+                        } else {
+                            return true;
+                        };
+                        expected.trim().is_empty() || contains(&after.text, &expected)
+                    })
+                }
+                _ => false,
+            };
+            if !contains(&after.text, &requested) && !lines_kept() {
                 return Err(lost(page, &requested));
             }
         }

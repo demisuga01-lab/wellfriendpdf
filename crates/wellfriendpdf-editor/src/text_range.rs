@@ -368,6 +368,27 @@ fn locate(layout: &PageTextLayout, reading: &Reading, start: usize, end: usize) 
             None => return Err(unlocated()),
         }
     }
+    // Overprinted copies (fake bold: the same glyph drawn again a fraction
+    // of a point away) are left out of the layout; they take the style too.
+    let matched: Vec<(usize, usize)> = out.clone();
+    for (index, layout_index) in matched {
+        let glyph = &reading.glyphs[index];
+        let size = layout.glyphs[layout_index].font_size;
+        let reach = (size * 0.12).max(0.75);
+        let (cx, cy) = cell(glyph.origin);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for &copy in grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                    let candidate = &reading.glyphs[copy];
+                    if used[copy] || candidate.text != glyph.text || distance(candidate.origin, glyph.origin) > reach {
+                        continue;
+                    }
+                    used[copy] = true;
+                    out.push((copy, layout_index));
+                }
+            }
+        }
+    }
     Ok(out)
 }
 

@@ -84,12 +84,13 @@ fn layout() -> PageTextLayout {
 #[test]
 fn layout_maps_every_glyph_to_logical_text_and_lines() {
     let layout = layout();
-    assert_eq!(layout.text, "Hello worldSecond line");
+    // The line break reads as a space (the content has none there).
+    assert_eq!(layout.text, "Hello world Second line");
     assert!(layout.editable);
     assert_eq!(layout.glyphs.len(), 22);
     assert_eq!(layout.lines.len(), 2);
     assert_eq!(layout.lines[0].range, [0, 11]);
-    assert_eq!(layout.lines[1].range, [11, 22]);
+    assert_eq!(layout.lines[1].range, [12, 23]);
     assert_eq!(
         layout.paragraphs.len(),
         1,
@@ -111,8 +112,9 @@ fn hit_test_and_caret_follow_glyph_edges() {
     // Right half of "H" snaps to the edge after it.
     assert_eq!(layout.hit_test([78.0, 703.0]), Some(1));
     assert_eq!(layout.hit_test([72.5, 703.0]), Some(0));
-    // A click left of the second line lands at its start.
-    assert_eq!(layout.hit_test([10.0, 688.0]), Some(11));
+    // A click left of the second line lands at its start (after the
+    // space the line break reads as).
+    assert_eq!(layout.hit_test([10.0, 688.0]), Some(12));
     let caret = layout.caret(0).expect("caret");
     assert!((caret.bottom[0] - 72.0).abs() < 1e-9);
     assert!(caret.top[1] > caret.bottom[1]);
@@ -132,11 +134,11 @@ fn selection_words_and_movement() {
     assert_eq!(layout.move_caret(2, CaretMove::WordRight), 6);
     assert_eq!(layout.move_caret(8, CaretMove::WordLeft), 6);
     assert_eq!(layout.move_caret(3, CaretMove::LineEnd), 11);
-    assert_eq!(layout.move_caret(14, CaretMove::LineStart), 11);
+    assert_eq!(layout.move_caret(14, CaretMove::LineStart), 12);
     let down = layout.move_caret(2, CaretMove::LineDown);
-    assert!((11..=14).contains(&down), "{down}");
+    assert!((12..=15).contains(&down), "{down}");
     assert_eq!(layout.move_caret(2, CaretMove::LineUp), 0);
-    assert_eq!(layout.paragraph_range(4), [0, 22]);
+    assert_eq!(layout.paragraph_range(4), [0, 23]);
 }
 
 #[test]
@@ -187,4 +189,57 @@ fn session_inserts_and_deletes_by_offset() {
         .expect("layout")
         .text
         .starts_with("Hello world"));
+}
+
+#[test]
+fn text_drawn_over_itself_reads_once_and_edits_reach_every_copy() {
+    // A heading drawn three times 0.5 pt apart (fake bold), then body text.
+    let content = b"BT /F1 12 Tf 72 700 Td (NAGAON) Tj ET BT /F1 12 Tf 72.5 700 Td (NAGAON) Tj ET BT /F1 12 Tf 73 700 Td (NAGAON) Tj ET BT /F1 12 Tf 72 680 Td (District office) Tj ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    assert_eq!(layout.text, "NAGAON District office");
+    assert_eq!(layout.overprints().len(), 2);
+    assert_eq!(layout.glyphs.iter().filter(|g| g.text == "G").count(), 1);
+    // "GAO" is edited in the drawn text and in both copies (model offsets).
+    assert_eq!(layout.model_ranges([2, 5]), vec![[2, 5], [8, 11], [14, 17]]);
+    // Text after the copies maps past them.
+    assert_eq!(layout.model_ranges([7, 15]), vec![[18, 26]]);
+    assert_eq!(layout.reading_order, vec![0, 1]);
+}
+
+#[test]
+fn reading_order_follows_the_page_not_the_content() {
+    // Values drawn before their labels on the same baselines.
+    let content = b"BT /F1 12 Tf 200 700 Td (Rina) Tj 0 -20 Td (Kampur) Tj ET BT /F1 12 Tf 72 700 Td (Name:) Tj 0 -20 Td (Village:) Tj ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    let order: Vec<String> = layout.reading_order.iter().map(|&i| layout.text_in(layout.lines[i].range)).collect();
+    assert_eq!(order, ["Name:", "Rina", "Village:", "Kampur"]);
+}
+
+#[test]
+fn words_set_apart_by_positioning_read_with_spaces_that_edit_as_insertion_points() {
+    // Words spaced by TJ offsets, letters spaced by Tc: no space glyphs.
+    let content = b"BT /F1 12 Tf 1 Tc 72 700 Td [(Hello) -300 (world) -280 (again)] TJ ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    assert_eq!(layout.text, "Hello world again");
+    assert!(layout.has_virtual_text());
+    // "world" is model [5, 10]; the virtual space before it is an insertion point.
+    assert_eq!(layout.model_ranges([6, 11]), vec![[5, 10]]);
+    assert_eq!(layout.model_ranges([5, 6]), vec![[5, 5]]);
+    assert_eq!(layout.model_text_in([5, 10]), "world");
+    // Glyph ranges index the layout text.
+    let w = layout.glyphs.iter().find(|g| g.text == "w").unwrap();
+    assert_eq!(w.range, [6, 7]);
+    // Letter-spacing alone (1 Tc) adds no spaces inside words.
+    assert!(!layout.text.contains("H e"));
+}
+
+#[test]
+fn microprint_reads_after_the_text_and_does_not_take_the_click() {
+    // A 1 pt security background line drawn first, then the heading over it.
+    let content = b"BT /F1 1 Tf 72 700 Td (DISTRICT DISTRICT DISTRICT DISTRICT DISTRICT DISTRICT DISTRICT) Tj ET BT /F1 12 Tf 72 698 Td (Certificate) Tj ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    assert_eq!(layout.background_lines, vec![0]);
+    assert_eq!(layout.reading_order.last(), Some(&0));
+    let offset = layout.hit_test([75.0, 700.5]).unwrap();
+    assert!(offset >= layout.lines[1].range[0], "a click on the heading lands in it");
 }

@@ -73,9 +73,12 @@ impl PdfEditorSession {
     pub fn new(bytes: &[u8]) -> Result<PdfEditorSession, JsValue> {
         console_error_panic_hook::set_once();
         wellfriendpdf_editor::apply::host_independent();
-        let engine = ContentEngine::open_bytes(bytes.to_vec()).map_err(js_err)?;
+        // Fonts without a Unicode mapping are read from their glyph shapes
+        // (the server replays from the same recognised bytes).
+        let bytes = wellfriendpdf_editor::recognise::with_recognised_text(bytes);
+        let engine = ContentEngine::open_bytes(bytes.clone()).map_err(js_err)?;
         Ok(Self {
-            bytes: bytes.to_vec(),
+            bytes,
             engine,
             cache: RenderDocumentCache::new(),
             fonts: MemoryFonts::new(),
@@ -119,8 +122,27 @@ impl PdfEditorSession {
     }
 
     /// Render a page at `dpi`: `{width, height, data}` with RGBA pixels.
+    /// With `transparent` the page background stays transparent (alpha 0,
+    /// straight alpha), as the CLI's `render --transparent` writes it.
     #[wasm_bindgen(js_name = renderPage)]
-    pub fn render_page(&mut self, page: usize, dpi: u32) -> Result<JsValue, JsValue> {
+    pub fn render_page(&mut self, page: usize, dpi: u32, transparent: Option<bool>) -> Result<JsValue, JsValue> {
+        if transparent == Some(true) {
+            let mut contract = self
+                .engine
+                .default_render_contract_for_page_box(page, dpi, RenderMode::Compat, wellfriendpdf_engine::render::PageBox::Crop)
+                .map_err(js_err)?;
+            contract.background.a = 0;
+            let buffer = self
+                .engine
+                .render_page_with_contract_and_cache(&contract, &CancelToken::none(), &mut self.cache)
+                .map_err(js_err)?;
+            let raw = buffer.to_raw_image_rgba();
+            let result = Object::new();
+            Reflect::set(&result, &"width".into(), &raw.width.into())?;
+            Reflect::set(&result, &"height".into(), &raw.height.into())?;
+            Reflect::set(&result, &"data".into(), &Uint8ClampedArray::from(raw.pixels.as_slice()).into())?;
+            return Ok(result.into());
+        }
         let buffer = self
             .engine
             .render_page_cancellable_with_mode_and_cache(
@@ -194,6 +216,15 @@ impl PdfEditorSession {
     pub fn signature_fields(&self) -> Result<String, JsValue> {
         let fields = wellfriendpdf_editor::signature_fields::signature_fields(&self.bytes).map_err(editor_err)?;
         serde_json::to_string(&fields).map_err(js_err)
+    }
+
+    /// Regions of a page found on its rendering (text lines, text blocks,
+    /// pictures and rules), for scanned and raster pages:
+    /// `{page, scanned, background, regions: [{id, kind, box, ink, image, parent?}], dpi}`.
+    #[wasm_bindgen(js_name = pageRegions)]
+    pub fn page_regions(&mut self, page: usize, dpi: Option<u32>) -> Result<String, JsValue> {
+        let regions = wellfriendpdf_editor::regions::page_regions(&self.engine, &mut self.cache, page, dpi).map_err(editor_err)?;
+        serde_json::to_string(&regions).map_err(js_err)
     }
 
     /// Make a library font available to added text and substitutions.
@@ -341,4 +372,12 @@ pub fn inserted_windows(pdf: &[u8], pages_json: &str) -> Result<js_sys::Array, J
         out.push(&js_sys::Uint8Array::from(window.as_slice()));
     }
     Ok(out)
+}
+
+/// An image (JPEG, PNG, WebP, GIF, BMP or TIFF) as a one-page PDF whose page
+/// is the image's pixel size in points: `renderPage(1, 72)` gives back the
+/// image's pixels.
+#[wasm_bindgen(js_name = imageDocument)]
+pub fn image_document(bytes: &[u8], mime_type: &str) -> Result<Vec<u8>, JsValue> {
+    wellfriendpdf_editor::image_document::image_document(bytes, mime_type).map_err(editor_err)
 }

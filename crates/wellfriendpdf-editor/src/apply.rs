@@ -54,6 +54,10 @@ pub struct OperationReport {
     /// A batch's reports, one per operation in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<OperationReport>,
+    /// The object an operation created (`liftRegion`): its selector, or
+    /// `null` when the operation's own edit deleted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<Option<crate::content_objects::ContentObjectSelector>>,
 }
 
 #[derive(Debug, Clone)]
@@ -537,7 +541,16 @@ pub fn apply_operation(
             crate::text_layer::add_text_layer(input, *page, lines, font.as_deref(), fonts, &mut report)?
         }
         EditorOperation::ConvertOcrText { page, lines, font } => {
-            crate::text_layer::convert_ocr_text(input, *page, lines, font.as_deref(), fonts, &mut report)?
+            // The invisible OCR text under the converted lines goes in the
+            // same operation, so the page does not hold the text twice.
+            let (cleaned, removed) = crate::text_layer::without_invisible_text(input, *page, lines)?;
+            if removed > 0 {
+                report.notes.push(format!("{removed} invisible text runs under the converted lines were removed."));
+            }
+            crate::text_layer::convert_ocr_text(&cleaned, *page, lines, font.as_deref(), fonts, &mut report)?
+        }
+        EditorOperation::LiftRegion { page, rect, fill, edit } => {
+            crate::lift::lift_region(input, *page, rect, fill, edit.as_ref(), fonts, &mut report)?
         }
         EditorOperation::SetFormField { name, value, kind, .. } => {
             let mut editor = PdfEditor::open_bytes(input.to_vec())?;
@@ -942,6 +955,31 @@ fn replace_text(
             )
         });
     }
+    // Words after the edit on its line that are spaced by positioning only
+    // would lose their gaps when the line is set again: the rest of the
+    // line is replaced too, with its spaces as real spaces.
+    if start < end {
+        if let Some(line) = before.lines.iter().find(|l| l.range[0] <= start && end <= l.range[1]) {
+            let line_end = line.range[1];
+            if end < line_end && before.has_virtual_space_in([end, line_end]) {
+                let rest = before.text_in([end, line_end]);
+                let widened = replace_text(
+                    input,
+                    page as u32,
+                    start,
+                    line_end,
+                    &before.text_in([start, line_end]),
+                    &format!("{text}{rest}"),
+                    fallback_font,
+                    fonts,
+                    fit,
+                    report,
+                )?;
+                report.caret = Some(start + text.chars().count());
+                return Ok(widened);
+            }
+        }
+    }
     // A smaller size re-sets the whole paragraph (the in-place transaction
     // keeps the source size).
     if fit.size.is_some() {
@@ -988,7 +1026,7 @@ fn replace_text(
 
     // 1. Keep the source font (the engine's per-run serializer, or its
     //    generated substitute when the source cannot encode the text).
-    let first = attempt(input, &request, page, &before, &source_fonts);
+    let first = attempt(input, &request, selection, page, &before, &source_fonts);
     let accepted = match first {
         Ok(result) if result.fonts_added.is_empty() => Ok((result, None)),
         // 2. A substitute was needed (or the source-font result failed the
@@ -1002,7 +1040,7 @@ fn replace_text(
                     lookup_name: (*id).to_owned(),
                     bytes: bytes.clone(),
                 });
-                match attempt(input, &approved, page, &before, &source_fonts) {
+                match attempt(input, &approved, selection, page, &before, &source_fonts) {
                     Ok(result) => Ok((result, library_font.clone())),
                     Err(library_error) => first
                         .map(|result| (result, None))
@@ -1023,6 +1061,28 @@ fn replace_text(
                     Ok(bytes) => return Ok(bytes),
                     Err(reset) if reset.code == crate::overflow::OVERFLOW => return Err(reset),
                     Err(_) => {}
+                }
+            }
+            // Shaped text (Bengali, Devanagari, Arabic …) is often written
+            // as one `/ActualText` span per line: a word inside it has no
+            // glyphs of its own, so the whole line is set again with the word
+            // replaced (and shaped again).
+            if error.message.contains("actual_text") || error.message.contains("ActualText") {
+                if let Some(line) = before.lines.iter().find(|l| l.range[0] <= start && end <= l.range[1]) {
+                    let [line_start, line_end] = line.range;
+                    if [line_start, line_end] != [start, end] {
+                        let line_text = before.text_in(line.range);
+                        let chars: Vec<char> = line_text.chars().collect();
+                        let (head, tail): (String, String) = (
+                            chars[..start - line_start].iter().collect(),
+                            chars[end - line_start..].iter().collect(),
+                        );
+                        let whole = format!("{head}{text}{tail}");
+                        if let Ok(bytes) = replace_text(input, page as u32, line_start, line_end, &line_text, &whole, fallback_font, fonts, fit, report) {
+                            report.caret = Some(start + text.chars().count());
+                            return Ok(bytes);
+                        }
+                    }
                 }
             }
             // QF-5213: the line's text run is edited in place instead.
@@ -1069,17 +1129,29 @@ struct Attempt {
 
 /// One reflow attempt, accepted only when the edited text reads back exactly
 /// and no glyphs on the edited lines overlap (a substitute run that was not
-/// re-spaced draws on top of its neighbours).
+/// re-spaced draws on top of its neighbours). `selection` is in the layout's
+/// text; text drawn over itself (fake bold) is edited in every copy, last
+/// first, so each copy's offsets hold.
 fn attempt(
     input: &[u8],
     request: &GeometricReflowRequest,
+    selection: [usize; 2],
     page: usize,
     before: &PageTextLayout,
     source_fonts: &[String],
 ) -> Result<Attempt, EditorError> {
-    let (bytes, _) = apply_reflow_region(input, request)?;
+    let mut ranges = before.model_ranges(selection);
+    ranges.sort_by(|a, b| b[0].cmp(&a[0]));
+    let mut bytes = input.to_vec();
+    for range in ranges {
+        let mut copy = request.clone();
+        copy.target_logical_scalar_range = Some(range);
+        // The model text of the range (virtual spaces are not in it).
+        copy.source_text = before.model_text_in(range);
+        bytes = apply_reflow_region(&bytes, &copy)?.0;
+    }
     let layout = crate::overlay::layout(&bytes, page)?;
-    let [start, end] = request.target_logical_scalar_range.unwrap_or([0, 0]);
+    let [start, end] = selection;
     let prefix = before.text_in([0, start]);
     let suffix = before.text_in([end, before.len()]);
     let expected = format!("{prefix}{}{suffix}", request.replacement_text);

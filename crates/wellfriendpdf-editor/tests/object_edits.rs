@@ -382,6 +382,8 @@ fn every_operation() -> Vec<(&'static str, Vec<u8>, EditorOperation)> {
             { "op": "addShape", "page": 1, "shape": "rectangle", "rect": { "x": 400.0, "y": 200.0, "width": 80.0, "height": 40.0 }, "fill": { "r": 1, "g": 0, "b": 0 } },
         ] }))),
         ("restyleTextRange", r(&report), op(json!({ "op": "restyleTextRange", "page": 1, "start": word0, "end": word1, "expected": word, "color": { "r": 0.8, "g": 0.0, "b": 0.0 }, "underline": true }))),
+        ("liftRegion", r(&report), op(json!({ "op": "liftRegion", "page": 1, "rect": { "x": 330.0, "y": 420.0, "width": 60.0, "height": 45.0 }, "fill": "auto" }))),
+        ("liftRegion", r(&report), op(json!({ "op": "liftRegion", "page": 1, "rect": { "x": 330.0, "y": 420.0, "width": 60.0, "height": 45.0 }, "fill": { "r": 1.0, "g": 1.0, "b": 1.0 }, "edit": { "kind": "transform", "matrix": { "a": 1, "b": 0, "c": 0, "d": 1, "e": -200, "f": -300 } } }))),
     ]
 }
 
@@ -402,7 +404,7 @@ fn every_operation_kind_has_an_exact_object_level_inverse() {
         "replaceText", "transformImage", "deleteImage", "replaceImage", "editVector", "editObject", "addText", "addImage",
         "addShape", "addLine", "addWhiteout", "addLink", "redact", "restyleText", "cropImage", "setImageOpacity", "rotatePage",
         "deletePage", "movePage", "insertBlankPage", "insertPages", "addAnnotation", "setFormField", "addTextLayer", "convertOcrText",
-        "editObjectText", "replaceObjectWithText", "editAnnotation", "batch", "restyleTextRange",
+        "editObjectText", "replaceObjectWithText", "editAnnotation", "batch", "restyleTextRange", "liftRegion", "liftRegion",
     ]
     .to_vec();
     expected.sort_unstable();

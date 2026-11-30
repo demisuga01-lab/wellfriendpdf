@@ -155,7 +155,8 @@ fn pages_are_rotated_moved_deleted_and_inserted() {
     let titles: Vec<String> = (1..=4)
         .map(|p| {
             let text = layout(&outcome.bytes, p).text;
-            text.split("Revenue").next().unwrap_or("").to_owned()
+            // The heading line ends where the next line begins (read as a space).
+            text.split("Revenue").next().unwrap_or("").trim_end().to_owned()
         })
         .collect();
     assert_eq!(titles, ["Annual Summary 3", "Annual Summary 2", "Annual Summary 1", "Annual Summary 2"]);

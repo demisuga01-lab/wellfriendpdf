@@ -203,3 +203,39 @@ fn a_real_document_keeps_everything_outside_the_range() {
         assert_eq!(PageTextLayout::from_bytes(&after, 1).unwrap().text, PageTextLayout::from_bytes(WIKIPEDIA, 1).unwrap().text);
     }
 }
+
+/// Offsets index the layout text with its virtual (positioned) word spaces:
+/// a range across one restyles both words and nothing else.
+#[test]
+fn a_range_across_a_positioned_word_space_restyles_both_words() {
+    let bytes = std::fs::read(format!("{}/../../tests/corpus/pdfs/existing/tracemonkey.pdf", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let layout = PageTextLayout::from_bytes(&bytes, 1).unwrap();
+    let chars: Vec<char> = layout.text.chars().collect();
+    let drawn = |i: usize| layout.glyphs.iter().any(|g| g.range[0] <= i && i < g.range[1]);
+    // A space no glyph draws, between two words of 3+ letters.
+    let at = (chars.len() / 4..chars.len() - 8)
+        .find(|&i| {
+            chars[i] == ' '
+                && !drawn(i)
+                && chars[i - 3..i].iter().all(|c| c.is_alphabetic())
+                && chars[i + 1..i + 4].iter().all(|c| c.is_alphabetic())
+        })
+        .expect("a positioned word space");
+    let (start, end) = (at - 3, at + 4);
+    let expected: String = chars[start..end].iter().collect();
+    let operation: EditorOperation = serde_json::from_value(
+        json!({ "op": "restyleTextRange", "page": 1, "start": start, "end": end, "expected": expected, "color": { "r": 0.9, "g": 0.0, "b": 0.0 } }),
+    )
+    .unwrap();
+    let (after, _) = apply_operation(&bytes, &operation, &library(), false).unwrap();
+    qpdf_check(&after);
+    assert_eq!(PageTextLayout::from_bytes(&after, 1).unwrap().text, layout.text);
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for g in layout.glyphs.iter().filter(|g| g.range[0] >= start && g.range[1] <= end) {
+        b = [b[0].min(g.bbox[0]), b[1].min(g.bbox[1]), b[2].max(g.bbox[2]), b[3].max(g.bbox[3])];
+    }
+    let area = [b[0] - 1.5, b[1] - 1.5, b[2] + 1.5, b[3] + 1.5];
+    let changed = differing(&render(&bytes), &render(&after));
+    assert!(!changed.is_empty());
+    assert!(changed.iter().all(|p| inside(*p, area)), "only the two words changed");
+}

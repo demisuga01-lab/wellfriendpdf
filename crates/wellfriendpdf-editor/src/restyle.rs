@@ -329,7 +329,10 @@ pub(crate) fn make_room(
         if !room.groups.is_empty() {
             let pushed = flow::push(&out, page as u32, &after, &room)?;
             let moved = crate::overlay::layout(&pushed, page)?;
-            if moved.text != after.text || moved.glyphs.len() != after.glyphs.len() {
+            // Moved lines may meet other text at new distances, so word
+            // spaces read from positions can differ; the text itself may not.
+            let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            if letters(&moved.text) != letters(&after.text) || moved.glyphs.len() != after.glyphs.len() {
                 return Err(EditorError::new(
                     "EDITOR_TEXT_LAYOUT_FAILED",
                     "moving the text below the edited paragraph changed it",
@@ -417,11 +420,14 @@ fn transaction(
         .unwrap_or_default();
     let new_text = restyle.new_text();
     let new_end = restyle.start + new_text.chars().count();
+    // The layout's offsets in the editing model's text (virtual word spaces
+    // and overprinted copies are layout-only).
+    let model = before.model_ranges([restyle.start, restyle.end])[0];
     let mut request: GeometricReflowRequest = serde_json::from_value(json!({
         "page": page,
-        "source_text": restyle.expected,
+        "source_text": before.model_text_in(model),
         "replacement_text": new_text,
-        "target_logical_scalar_range": [restyle.start, restyle.end],
+        "target_logical_scalar_range": model,
     }))
     .map_err(|e| EditorError::new("EDITOR_OPERATION_INVALID", e.to_string()))?;
     request.font_policy = format!("approved_substitute:{}", restyle.font);

@@ -164,11 +164,47 @@ pub struct PageTextLayout {
     /// Text inside Form XObjects placed by the page content, in placement
     /// order; it follows the page's own text.
     pub forms: Vec<EditorFormText>,
+    /// Indexes into [`Self::lines`] in reading order (top to bottom, then
+    /// left to right on a shared baseline band), whatever order the
+    /// content draws them in. [`Self::text`] keeps the content order, so
+    /// edits stay where the producer put the text.
+    pub reading_order: Vec<usize>,
+    /// Lines of microprint (text under 2.5 pt, such as the security
+    /// background of certificates): they come last in
+    /// [`Self::reading_order`] and a click selects them only away from
+    /// normal text.
+    pub background_lines: Vec<usize>,
     #[serde(skip)]
     chars: Vec<char>,
     /// Scalars of the page content's own text (before any form text).
     #[serde(skip)]
     page_chars: usize,
+    /// Copies of text drawn again over itself with a small offset (fake
+    /// bold) or exactly on top of itself: their glyphs are left out and
+    /// their text is not part of [`Self::text`]; an edit of the visible text
+    /// is made to every copy (see [`Self::model_ranges`]).
+    #[serde(skip)]
+    overprints: Vec<Overprint>,
+    /// The editing model's text of the page content (with overprinted
+    /// copies, without virtual spaces).
+    #[serde(skip)]
+    model_chars: Vec<char>,
+    /// For each scalar of the page content's part of [`Self::text`]: its
+    /// model offset, and whether it is a model scalar (`false`: a virtual
+    /// space). Empty when the text is the model text.
+    #[serde(skip)]
+    units: Vec<(usize, bool)>,
+}
+
+/// One overprinted copy, in the editing model's offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overprint {
+    /// `[start, end)` of the copy's text in the model text.
+    pub copy: [usize; 2],
+    /// Where the text it repeats starts in the model text.
+    pub primary: usize,
+    /// The model text left out: the copy and whitespace joining it.
+    pub removed: [usize; 2],
 }
 
 impl PageTextLayout {
@@ -178,12 +214,52 @@ impl PageTextLayout {
         let source = crate::advanced_editing::editor_layout::glyph_layout(engine, &pdf_page)?;
         let editable = source.editable;
         let mut logical_text = source.logical_text;
-        let page_chars = logical_text.chars().count();
         let mut glyphs: Vec<EditorGlyph> = source
             .glyphs
             .into_iter()
             .map(|glyph| editor_glyph(glyph, None, 0))
             .collect();
+        // Text drawn two or three times over itself (fake bold, an overprint)
+        // reads once.
+        let model_chars: Vec<char> = logical_text.chars().collect();
+        let overprints = find_overprints(&glyphs, &logical_text);
+        if !overprints.is_empty() {
+            let (text, kept) = without_overprints(&logical_text, &glyphs, &overprints);
+            logical_text = text;
+            glyphs = kept;
+        }
+        // Words placed apart by positioning alone (TJ offsets, absolute
+        // Tm moves) read with a space between them.
+        let spaces = virtual_spaces(&glyphs, &logical_text);
+        let units = if overprints.is_empty() && spaces.is_empty() {
+            Vec::new()
+        } else {
+            let inside = |m: usize| overprints.iter().any(|o| o.removed[0] <= m && m < o.removed[1]);
+            let mut kept_model: Vec<usize> = (0..model_chars.len()).filter(|m| !inside(*m)).collect();
+            kept_model.push(model_chars.len());
+            let mut units = Vec::with_capacity(kept_model.len() + spaces.len());
+            // Layout offsets of each deduplicated offset: (start side, end side).
+            let mut start_of = Vec::with_capacity(kept_model.len());
+            let mut end_of = Vec::with_capacity(kept_model.len());
+            let mut next_space = spaces.iter().peekable();
+            for (d, &m) in kept_model.iter().enumerate() {
+                end_of.push(units.len());
+                if next_space.peek() == Some(&&d) {
+                    next_space.next();
+                    units.push((m, false));
+                }
+                start_of.push(units.len());
+                if d + 1 < kept_model.len() {
+                    units.push((m, true));
+                }
+            }
+            for glyph in &mut glyphs {
+                glyph.range = [start_of[glyph.range[0]], end_of[glyph.range[1]].max(start_of[glyph.range[0]])];
+            }
+            logical_text = units.iter().map(|&(m, real)| if real { model_chars[m] } else { ' ' }).collect();
+            units
+        };
+        let page_chars = logical_text.chars().count();
         // Text inside forms the page places follows the page's own text; a
         // form starts a new line and paragraph.
         let mut forms = Vec::new();
@@ -237,7 +313,23 @@ impl PageTextLayout {
             user_unit: pdf_page.user_unit,
             forms,
             page_chars,
+            overprints,
+            reading_order: Vec::new(),
+            background_lines: Vec::new(),
+            model_chars,
+            units,
         };
+        layout.background_lines = (0..layout.lines.len())
+            .filter(|&i| {
+                let line = &layout.lines[i];
+                let glyphs = &layout.glyphs[line.glyphs[0]..line.glyphs[1]];
+                let size = glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.font_size).fold(0.0_f64, f64::max);
+                size > 0.0 && size < MICROPRINT_SIZE
+            })
+            .collect();
+        layout.reading_order = reading_order(&layout.lines, &layout.glyphs);
+        let background = layout.background_lines.clone();
+        layout.reading_order.sort_by_key(|i| background.binary_search(i).is_ok());
         for (index, line) in layout.lines.iter().enumerate() {
             for glyph in &mut layout.glyphs[line.glyphs[0]..line.glyphs[1]] {
                 glyph.line = index;
@@ -250,6 +342,78 @@ impl PageTextLayout {
     pub fn from_bytes(bytes: &[u8], page: usize) -> Result<Self> {
         let engine = ContentEngine::open_bytes(bytes.to_vec())?;
         Self::build(&engine, page)
+    }
+
+    /// Overprinted copies left out of [`Self::text`] (model offsets).
+    pub fn overprints(&self) -> &[Overprint] {
+        &self.overprints
+    }
+
+    /// The editing model's ranges for `[start, end)` of [`Self::text`]: the
+    /// range itself, then the same text in every overprinted copy of it
+    /// (fake bold), in model offsets. Without overprints it is the range.
+    pub fn model_ranges(&self, [start, end]: [usize; 2]) -> Vec<[usize; 2]> {
+        let (start_model, end_model) = if self.units.is_empty() {
+            (start, end)
+        } else {
+            let model_len = self.model_chars.len();
+            let page = self.units.len();
+            // Offsets past the page content's text (forms) keep their distance.
+            let beyond = |offset: usize| offset - page + model_len;
+            // A range starts at its first scalar's model offset (after any
+            // left-out copy); it ends after its last model scalar. A virtual
+            // space is an insertion point: an empty model range.
+            let end_side = |offset: usize| match offset {
+                0 => 0,
+                o if o > page => beyond(o),
+                o => {
+                    let (m, real) = self.units[o - 1];
+                    m + usize::from(real)
+                }
+            };
+            let start_side = |offset: usize| match offset {
+                o if o > page => beyond(o),
+                o if o == page => model_len,
+                o => self.units[o].0,
+            };
+            if start < end {
+                let a = start_side(start);
+                (a, end_side(end).max(a))
+            } else {
+                let a = end_side(start);
+                (a, a)
+            }
+        };
+        let mut out = vec![[start_model, end_model]];
+        for overprint in &self.overprints {
+            let length = overprint.copy[1] - overprint.copy[0];
+            let primary = [overprint.primary, overprint.primary + length];
+            let (a, b) = (start_model.max(primary[0]), end_model.min(primary[1]));
+            if a < b {
+                out.push([overprint.copy[0] + (a - primary[0]), overprint.copy[0] + (b - primary[0])]);
+            }
+        }
+        out
+    }
+
+    /// The editing model's text of a model range (see [`Self::model_ranges`]).
+    pub fn model_text_in(&self, [start, end]: [usize; 2]) -> String {
+        if self.units.is_empty() {
+            return self.text_in([start, end]);
+        }
+        let end = end.min(self.model_chars.len());
+        self.model_chars[start.min(end)..end].iter().collect()
+    }
+
+    /// Whether `[start, end)` of [`Self::text`] holds a virtual space.
+    pub fn has_virtual_space_in(&self, [start, end]: [usize; 2]) -> bool {
+        self.units.get(start..end.min(self.units.len())).is_some_and(|units| units.iter().any(|(_, real)| !real))
+    }
+
+    /// Whether [`Self::text`] differs from the editing model's text (virtual
+    /// spaces, overprinted copies left out).
+    pub fn has_virtual_text(&self) -> bool {
+        !self.units.is_empty()
     }
 
     /// Number of scalars in [`Self::text`] (the largest caret offset).
@@ -538,6 +702,19 @@ impl PageTextLayout {
     }
 
     fn nearest_line(&self, point: [f64; 2]) -> Option<usize> {
+        // Normal text within 6 pt wins over microprint under the click.
+        let normal = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.background_lines.binary_search(index).is_err())
+            .map(|(index, line)| (index, rect_distance(&line.bbox, point)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((index, distance)) = normal {
+            if distance <= 6.0 {
+                return Some(index);
+            }
+        }
         self.lines
             .iter()
             .enumerate()
@@ -680,6 +857,183 @@ fn form_placements(engine: &ContentEngine, page: &crate::document::PdfPage) -> R
         }
     }
     Ok(out)
+}
+
+/// Offsets (in `text`) where a word space is missing: consecutive glyphs
+/// with no text between them that are set apart by positioning only, as
+/// pdftotext and pdf.js read such text:
+/// - on one line, a gap wider than the line's letter gap (its lower
+///   quartile, which absorbs letter-spacing) by 0.08 em and by 45% of the
+///   way to the line's typical word gap (tight justified lines);
+/// - where one line ends and the next starts without whitespace, unless
+///   the line ends in a hyphen.
+fn virtual_spaces(glyphs: &[EditorGlyph], text: &str) -> Vec<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let visible = |g: &EditorGlyph| !g.invisible && !g.text.trim().is_empty();
+    // Consecutive pairs on one line, with their gaps along the baseline.
+    let mut pairs: Vec<(usize, f64, f64)> = Vec::new(); // (index of second, gap, size)
+    let mut out = Vec::new();
+    let flush = |pairs: &mut Vec<(usize, f64, f64)>, out: &mut Vec<usize>| {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut gaps: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        gaps.sort_by(f64::total_cmp);
+        let letter = gaps[gaps.len() / 4].max(0.0);
+        let size = pairs.iter().map(|p| p.2).fold(0.0_f64, f64::max).max(1e-6);
+        let mut words: Vec<f64> = gaps.iter().copied().filter(|g| *g > letter + 0.08 * size).collect();
+        let word = if words.is_empty() {
+            letter + 0.25 * size
+        } else {
+            let mid = words.len() / 2;
+            *words.select_nth_unstable_by(mid, f64::total_cmp).1
+        };
+        let threshold = (letter + 0.45 * (word - letter)).max(letter + 0.08 * size).max(0.06 * size);
+        for &(index, gap, _) in pairs.iter() {
+            if gap > threshold {
+                out.push(glyphs[index].range[0]);
+            }
+        }
+        pairs.clear();
+    };
+    let joined = |i: usize| chars.get(i).is_some_and(|c| c.is_whitespace());
+    for index in 1..glyphs.len() {
+        let (a, b) = (&glyphs[index - 1], &glyphs[index]);
+        let adjacent = visible(a)
+            && visible(b)
+            && a.range[1] == b.range[0]
+            && !(a.range[1] > 0 && (joined(a.range[1] - 1) || joined(b.range[0])));
+        if starts_new_line(a, b) {
+            flush(&mut pairs, &mut out);
+            if adjacent && !a.text.ends_with(['-', '\u{2010}', '\u{00AD}']) {
+                out.push(b.range[0]);
+            }
+            continue;
+        }
+        if !adjacent || a.vertical || b.vertical {
+            continue;
+        }
+        let Some(direction) = unit(a.baseline[0], a.baseline[1]).or_else(|| unit(b.baseline[0], b.baseline[1])) else {
+            continue;
+        };
+        let gap = dot(sub(b.baseline[0], a.baseline[1]), direction);
+        pairs.push((index, gap, a.font_size.max(b.font_size).max(1e-6)));
+    }
+    flush(&mut pairs, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Runs of glyphs that repeat an earlier run (same text, font and size)
+/// shifted by at most a fifth of the size: two or more visible glyphs each.
+fn find_overprints(glyphs: &[EditorGlyph], text: &str) -> Vec<Overprint> {
+    let visible = |g: &EditorGlyph| !g.invisible && !g.text.trim().is_empty();
+    let near = |a: &EditorGlyph, b: &EditorGlyph| {
+        let size = a.font_size.max(1e-6);
+        let (dx, dy) = (b.baseline[0][0] - a.baseline[0][0], b.baseline[0][1] - a.baseline[0][1]);
+        a.text == b.text
+            && a.font_resource == b.font_resource
+            && (a.font_size - b.font_size).abs() < 0.01 * size
+            && dx.abs() <= 0.2 * size
+            && dy.abs() <= 0.2 * size
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut shadow = vec![false; glyphs.len()];
+    let mut i = 0;
+    while i < glyphs.len() {
+        if !visible(&glyphs[i]) {
+            i += 1;
+            continue;
+        }
+        // The earliest kept glyph this one repeats.
+        let Some(j) = (0..i).find(|&j| !shadow[j] && visible(&glyphs[j]) && near(&glyphs[j], &glyphs[i])) else {
+            i += 1;
+            continue;
+        };
+        let offset = (glyphs[i].baseline[0][0] - glyphs[j].baseline[0][0], glyphs[i].baseline[0][1] - glyphs[j].baseline[0][1]);
+        // Extend while the next glyphs repeat the next ones by the same offset.
+        let (mut a, mut b, mut count) = (j, i, 1);
+        while b + 1 < glyphs.len() && a + 1 < i {
+            let (na, nb) = (&glyphs[a + 1], &glyphs[b + 1]);
+            let d = (nb.baseline[0][0] - na.baseline[0][0], nb.baseline[0][1] - na.baseline[0][1]);
+            let size = na.font_size.max(1e-6);
+            let same_offset = (d.0 - offset.0).abs() < 0.05 * size && (d.1 - offset.1).abs() < 0.05 * size;
+            let matches = if visible(nb) { near(na, nb) && same_offset } else { na.text == nb.text };
+            if !matches {
+                break;
+            }
+            a += 1;
+            b += 1;
+            if visible(nb) {
+                count += 1;
+            }
+        }
+        if count >= 2 {
+            let copy = [glyphs[i].range[0], glyphs[b].range[1]];
+            let primary = glyphs[j].range[0];
+            // Whitespace joining the copy to what precedes it goes with it
+            // when whitespace also follows (or nothing does).
+            let mut start = copy[0];
+            let follows_space = chars.get(copy[1]).is_none_or(|c| c.is_whitespace());
+            while start > glyphs[a].range[1] && follows_space && chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            out.push(Overprint { copy, primary, removed: [start, copy[1]] });
+            for flag in &mut shadow[i..=b] {
+                *flag = true;
+            }
+            i = b + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The text without the overprinted copies, and the glyphs that stay with
+/// their ranges in that text.
+fn without_overprints(text: &str, glyphs: &[EditorGlyph], overprints: &[Overprint]) -> (String, Vec<EditorGlyph>) {
+    let removed_before = |offset: usize| -> usize {
+        overprints.iter().map(|o| o.removed[1].min(offset).saturating_sub(o.removed[0])).sum()
+    };
+    let inside = |offset: usize| overprints.iter().any(|o| o.removed[0] <= offset && offset < o.removed[1]);
+    let kept_text: String = text.chars().enumerate().filter(|(i, _)| !inside(*i)).map(|(_, c)| c).collect();
+    let kept = glyphs
+        .iter()
+        .filter(|g| !inside(g.range[0]) && !(g.range[0] == g.range[1] && overprints.iter().any(|o| o.removed[0] < g.range[0] && g.range[0] <= o.removed[1])))
+        .map(|g| {
+            let mut g = g.clone();
+            g.range = [g.range[0] - removed_before(g.range[0]), g.range[1] - removed_before(g.range[1])];
+            g
+        })
+        .collect();
+    (kept_text, kept)
+}
+
+/// Text smaller than this (points) is microprint.
+const MICROPRINT_SIZE: f64 = 2.5;
+
+/// Lines top to bottom (in display terms: page user space with y up), lines
+/// whose vertical centres lie within half a line of each other read left to
+/// right.
+fn reading_order(lines: &[EditorLine], glyphs: &[EditorGlyph]) -> Vec<usize> {
+    let size = |line: &EditorLine| {
+        glyphs[line.glyphs[0]..line.glyphs[1]].iter().map(|g| g.font_size).fold(0.0_f64, f64::max).max(1.0)
+    };
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (la, lb) = (&lines[a], &lines[b]);
+        let (ya, yb) = ((la.bbox[1] + la.bbox[3]) / 2.0, (lb.bbox[1] + lb.bbox[3]) / 2.0);
+        let band = 0.5 * size(la).max(size(lb));
+        if (ya - yb).abs() <= band {
+            la.bbox[0].total_cmp(&lb.bbox[0])
+        } else {
+            yb.total_cmp(&ya)
+        }
+    });
+    order
 }
 
 fn is_space_text(text: &str) -> bool {
@@ -924,16 +1278,25 @@ impl TextEditSession {
                 "text edit needs page text to anchor the change",
             ));
         };
-        let source_text = before.text_in(selection);
-        let request: crate::text_reflow::GeometricReflowRequest =
-            serde_json::from_value(serde_json::json!({
-                "page": page,
-                "source_text": source_text,
-                "replacement_text": replacement,
-                "target_logical_scalar_range": selection,
-            }))
-            .map_err(|error| WellfriendError::invalid_input(error.to_string()))?;
-        let (edited, report) = crate::text_reflow::apply_reflow_region(self.bytes(), &request)?;
+        // Every copy of overprinted text, in the model's offsets (virtual
+        // word spaces are layout-only), last first.
+        let mut ranges = before.model_ranges(selection);
+        ranges.sort_by(|a, b| b[0].cmp(&a[0]));
+        let mut edited = self.bytes().to_vec();
+        let mut report = serde_json::Value::Null;
+        for range in ranges {
+            let request: crate::text_reflow::GeometricReflowRequest =
+                serde_json::from_value(serde_json::json!({
+                    "page": page,
+                    "source_text": before.model_text_in(range),
+                    "replacement_text": replacement,
+                    "target_logical_scalar_range": range,
+                }))
+                .map_err(|error| WellfriendError::invalid_input(error.to_string()))?;
+            let (bytes, step) = crate::text_reflow::apply_reflow_region(&edited, &request)?;
+            edited = bytes;
+            report = serde_json::to_value(step).unwrap_or(serde_json::Value::Null);
+        }
         let after = PageTextLayout::from_bytes(&edited, page)?;
         let dirty_region = changed_region(&before, &after);
         self.history.truncate(self.current + 1);

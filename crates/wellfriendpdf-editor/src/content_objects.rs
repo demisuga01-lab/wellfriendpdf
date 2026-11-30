@@ -317,6 +317,13 @@ pub enum ObjectAction<'a> {
         size: Option<f64>,
         color: Option<&'a Rgb>,
     },
+    /// Lift the pixels of an image under `rect` into an image object of
+    /// their own at the same place, painting the paper colour under them
+    /// (`liftRegion`, see [`crate::lift`]).
+    Lift {
+        rect: &'a crate::ops::Rect,
+        fill: &'a crate::lift::LiftFill,
+    },
 }
 
 /// What an applied object edit did.
@@ -326,6 +333,8 @@ pub struct ObjectOutcome {
     pub changed: [f64; 4],
     pub notes: Vec<String>,
     pub fonts_added: Vec<String>,
+    /// The image XObject a lift created.
+    pub lifted: Option<ObjectId>,
 }
 
 // ---- matrices ----
@@ -1239,7 +1248,7 @@ impl Walker<'_> {
     /// A `q … Q` that drew two or more objects becomes a group (not the
     /// block that wraps a whole page, nor one that covers nearly all of it).
     fn group(&mut self, container: &Container<'_>, q: usize, end: usize, mark: (usize, usize, usize), saved: &State, depth: usize) {
-        let members = self.since(mark);
+        let members: Vec<&ContentObject> = self.since(mark).into_iter().filter(|m| !m.has("invisible")).collect();
         if members.len() < 2 {
             return;
         }
@@ -1259,7 +1268,7 @@ impl Walker<'_> {
     }
 
     fn layer_group(&mut self, container: &Container<'_>, start: usize, end: usize, mark: (usize, usize, usize), at_start: &State, layer: String) {
-        let members = self.since(mark);
+        let members: Vec<&ContentObject> = self.since(mark).into_iter().filter(|m| !m.has("invisible")).collect();
         if members.is_empty() {
             return;
         }
@@ -1370,7 +1379,9 @@ impl Walker<'_> {
                         let w0 = font.width(code);
                         let glyph = [0.0, font.descent * tfs + state.text.ts, w0 * tfs * th, font.ascent * tfs + state.text.ts];
                         let page_box = transform_box(mul(text.tm, ctm), glyph);
-                        if visible && page_box.iter().all(|v| v.is_finite()) && (glyph[2] - glyph[0]).abs() > 0.0 {
+                        // Invisible text (an OCR layer, Tr 3) is listed for the
+                        // editor's own use only (see `page_content_objects`).
+                        if (visible || mode == 3) && page_box.iter().all(|v| v.is_finite()) && (glyph[2] - glyph[0]).abs() > 0.0 {
                             boxes.push(page_box);
                         }
                         if (4..=7).contains(&mode) && page_box.iter().all(|v| v.is_finite()) {
@@ -1488,6 +1499,9 @@ impl Walker<'_> {
             }
             if !run.decodable {
                 traits.push("undecodable");
+            }
+            if run.render_mode == 3 {
+                traits.push("invisible");
             }
             if run.font.coloured_glyphs {
                 traits.push("colouredGlyphs");
@@ -1651,6 +1665,14 @@ fn shading_bbox(document: &Document, resources: Option<&Dictionary>, name: &[u8]
 /// Every visible object of `page`: images, inline images, paths, shadings,
 /// then text runs, then groups and layers.
 pub fn page_content_objects(document: &Document, page: u32) -> Result<PageContentObjects, EditorError> {
+    read_page(document, page).map(|(mut objects, _)| {
+        objects.objects.retain(|o| !o.has("invisible"));
+        objects
+    })
+}
+
+/// [`page_content_objects`] with the invisible text runs (an OCR layer).
+pub(crate) fn page_content_objects_with_invisible(document: &Document, page: u32) -> Result<PageContentObjects, EditorError> {
     read_page(document, page).map(|(objects, _)| objects)
 }
 
@@ -2596,6 +2618,46 @@ pub fn edit_object_with(input: &[u8], selector: &ContentObjectSelector, action: 
                     vec![Splice { start, end: end + 1, operations: ops }]
                 }
             }
+        }
+        ObjectAction::Lift { rect, fill } => {
+            let matrix = object.matrix.ok_or_else(|| refused("only raster images can be lifted"))?;
+            let inline = match object.selector.kind {
+                ContentObjectKind::Image => None,
+                ContentObjectKind::InlineImage => match range.first().and_then(|o| o.operands.first()) {
+                    Some(Object::Stream(stream)) => Some(stream.clone()),
+                    _ => return Err(stale()),
+                },
+                _ => return Err(refused("only raster images can be lifted; select a scanned or photographed area")),
+            };
+            let image = object.image_object.as_ref().map(|id| (id.number, id.generation));
+            let lifted = crate::lift::lift(&mut document, input, selector.page_number, matrix, image, inline.as_ref(), rect, fill)?;
+            let mut resources = if last_is_page {
+                own_resources(&mut document, last_id, true)?
+            } else {
+                let own = own_resources(&mut document, last_id, false)?;
+                if own.is_empty() { fallback_resources.clone().unwrap_or_default() } else { own }
+            };
+            let name = fresh_name(&document, &resources, b"XObject", "WFlift");
+            add_resource(&mut resources, &document, b"XObject", &name, lifted.image);
+            let underlay_name = match &lifted.underlay {
+                crate::lift::Underlay::Image(id) | crate::lift::Underlay::Cleared(id) => {
+                    let paper = fresh_name(&document, &resources, b"XObject", "WFpaper");
+                    add_resource(&mut resources, &document, b"XObject", &paper, *id);
+                    Some(paper)
+                }
+                _ => None,
+            };
+            set_resources(&mut document, last_id, resources)?;
+            let mut operations = range.clone();
+            if let (crate::lift::Underlay::Cleared(_), Some(cleared)) = (&lifted.underlay, &underlay_name) {
+                // The source stencil is drawn from its copy without the area.
+                operations[0] = op("Do", vec![Object::Name(cleared.clone().into_bytes())]);
+            }
+            operations.extend(crate::lift::operators(&lifted, name.as_bytes(), underlay_name.as_deref().map(str::as_bytes))?);
+            outcome.changed = lifted.changed;
+            outcome.lifted = Some(lifted.image);
+            outcome.notes.push("The area is now its own image object; the page looks the same.".into());
+            vec![Splice { start, end: end + 1, operations }]
         }
     };
 
