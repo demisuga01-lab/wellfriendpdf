@@ -245,12 +245,19 @@ fn ink_mask(pixels: &[u8], channels: usize, width: usize, height: usize, scale: 
     }
     // The paper is the most common tile level (a sheet scanned on a lighter
     // scanner bed, or a page with a white margin, keeps its own paper).
+    // Counted over the middle of the page (the scanner bed shows at the
+    // edges), over a wide window (a sheet's paper is uneven, the bed flat).
     let mut tile_histogram = [0u32; 256];
-    for &level in &p90s {
-        tile_histogram[level as usize] += 1;
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let central = tx * 10 >= tiles_x && tx * 10 < tiles_x * 9 && ty * 10 >= tiles_y && ty * 10 < tiles_y * 9;
+            if central || tiles_x < 10 || tiles_y < 10 {
+                tile_histogram[p90s[ty * tiles_x + tx] as usize] += 1;
+            }
+        }
     }
     let smoothed: Vec<u32> = (0..256usize)
-        .map(|i| (i.saturating_sub(4)..=(i + 4).min(255)).map(|j| tile_histogram[j]).sum())
+        .map(|i| (i.saturating_sub(10)..=(i + 10).min(255)).map(|j| tile_histogram[j]).sum())
         .collect();
     let paper_level = (0..256).max_by_key(|&i| (smoothed[i], i)).unwrap_or(255) as i32;
     let threshold = (((paper_level - dark) as f64) * 0.3).clamp(24.0, 90.0) as i32;
@@ -794,7 +801,8 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
 
     // Panels and balloons: areas closed by frames and outlines.
     let line_boxes: Vec<[u32; 4]> = regions.iter().filter(|r| r.kind == RegionKind::TextLine).map(|r| r.bbox).collect();
-    let (panels, balloons) = panels_and_balloons(&full, width, height, &line_boxes, text_height);
+    let rule_boxes: Vec<[u32; 4]> = regions.iter().filter(|r| r.kind == RegionKind::Rule).map(|r| r.bbox).collect();
+    let (panels, balloons) = panels_and_balloons(&full, width, height, &line_boxes, &rule_boxes, text_height);
     for (bbox, framed) in &panels {
         regions.push(PixelRegion { kind: RegionKind::Picture, bbox: *bbox, ink: None, parent: None, role: Some(if *framed { PictureRole::Panel } else { PictureRole::Art }) });
     }
@@ -928,7 +936,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
 /// gets its padded box as the balloon. Works on 2 px cells: the paper
 /// reachable from the page border is the gutter; what it cannot reach is
 /// inside a frame.
-fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32; 4]], text_height: u32) -> (Vec<([u32; 4], bool)>, Vec<[u32; 4]>) {
+fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32; 4]], rules: &[[u32; 4]], text_height: u32) -> (Vec<([u32; 4], bool)>, Vec<[u32; 4]>) {
     const C: usize = 2;
     let (gw, gh) = (width.div_ceil(C), height.div_ceil(C));
     let mut ink = vec![false; gw * gh];
@@ -1002,8 +1010,16 @@ fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32
         if w >= min_side && h >= min_side && *cells * 100 >= page_cells && *cells * 10 <= page_cells * 9 {
             // A frame encloses paper; a solid photo or drawing is art.
             let framed = *paper * 4 >= *cells;
-            panels.push((to_px(*b), framed));
-            panel_ids.push(id as u32);
+            // Panels that share a frame line (no gutter between them) are
+            // cut apart at the long rules crossing them.
+            let mut parts = vec![to_px(*b)];
+            if framed {
+                parts = split_at_rules(to_px(*b), rules, 0);
+            }
+            for part in parts {
+                panels.push((part, framed));
+                panel_ids.push(id as u32);
+            }
         }
     }
     // Balloons: paper inside a panel closed off from the panel's own
@@ -1015,7 +1031,14 @@ fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32
         if cx >= gw || cy >= gh {
             continue;
         }
-        let Some(panel) = panel_ids.iter().position(|id| *id == label[cy * gw + cx]) else { continue };
+        let (px_, py_) = ((cx * C) as u32, (cy * C) as u32);
+        let Some(panel) = panel_ids
+            .iter()
+            .enumerate()
+            .position(|(i, id)| *id == label[cy * gw + cx] && panels[i].0[0] <= px_ && px_ < panels[i].0[2] && panels[i].0[1] <= py_ && py_ < panels[i].0[3])
+        else {
+            continue;
+        };
         if balloons.iter().any(|b| (b[0] as usize) <= cx * C && cx * C < b[2] as usize && (b[1] as usize) <= cy * C && cy * C < b[3] as usize) {
             continue;
         }
@@ -1054,6 +1077,19 @@ fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32
         }
         stack.clear();
         let pad = (text_height / 2).max(2);
+        // A closed balloon is little more than its text; a larger closed
+        // area is the panel's own background.
+        if !leaked && b[0] != usize::MAX {
+            let px = to_px(b);
+            let text_area: u64 = lines
+                .iter()
+                .filter(|l| l[0] >= px[0] && l[2] <= px[2] && l[1] >= px[1] && l[3] <= px[3])
+                .map(|l| u64::from(l[2] - l[0]) * u64::from(l[3] - l[1]))
+                .sum();
+            if (cells * C * C) as u64 > text_area * 8 {
+                leaked = true;
+            }
+        }
         if !leaked && b[0] != usize::MAX {
             // The outline around the light area belongs to the balloon.
             let px = to_px(b);
@@ -1075,6 +1111,58 @@ fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32
         }
     }
     (panels, balloons)
+}
+
+/// Cut a panel at the frame lines crossing it: rule segments at one
+/// position (within 4 px) that together run most of its height (or width),
+/// away from its edges. Segments broken where artwork touches the frame
+/// still add up.
+fn split_at_rules(p: [u32; 4], rules: &[[u32; 4]], depth: usize) -> Vec<[u32; 4]> {
+    if depth > 8 {
+        return vec![p];
+    }
+    let (pw, ph) = (p[2] - p[0], p[3] - p[1]);
+    let inside = |r: &&[u32; 4]| r[0] < p[2] && r[2] > p[0] && r[1] < p[3] && r[3] > p[1];
+    for vertical in [true, false] {
+        let mut segments: Vec<(u32, u32, [u32; 4])> = rules
+            .iter()
+            .filter(inside)
+            .filter(|r| if vertical { (r[3] - r[1]) > 4 * (r[2] - r[0]) } else { (r[2] - r[0]) > 4 * (r[3] - r[1]) })
+            .map(|r| {
+                let centre = if vertical { (r[0] + r[2]) / 2 } else { (r[1] + r[3]) / 2 };
+                let length = if vertical { r[3].min(p[3]) - r[1].max(p[1]) } else { r[2].min(p[2]) - r[0].max(p[0]) };
+                (centre, length, *r)
+            })
+            .collect();
+        segments.sort_by_key(|s| s.0);
+        let (extent, low, high) = if vertical { (ph, p[0], p[2]) } else { (pw, p[1], p[3]) };
+        let span = high - low;
+        let mut i = 0;
+        while i < segments.len() {
+            let mut j = i;
+            let (mut total, mut lo, mut hi) = (0u32, u32::MAX, 0u32);
+            while j < segments.len() && segments[j].0 <= segments[i].0 + 4 {
+                total += segments[j].1;
+                let r = segments[j].2;
+                lo = lo.min(if vertical { r[0] } else { r[1] });
+                hi = hi.max(if vertical { r[2] } else { r[3] });
+                j += 1;
+            }
+            let centre = segments[i].0;
+            if total * 10 >= extent * 6 && centre > low + span / 8 && centre < high - span / 8 {
+                let (first, second) = if vertical {
+                    ([p[0], p[1], lo, p[3]], [hi, p[1], p[2], p[3]])
+                } else {
+                    ([p[0], p[1], p[2], lo], [p[0], hi, p[2], p[3]])
+                };
+                let mut out = split_at_rules(first, rules, depth + 1);
+                out.extend(split_at_rules(second, rules, depth + 1));
+                return out;
+            }
+            i = j;
+        }
+    }
+    vec![p]
 }
 
 /// Recursive XY-cut of the occupied cells inside `[x0, y0, x1, y1)`: the

@@ -217,7 +217,12 @@ fn main() {
                                     _ => true,
                                 };
                                 if !reads {
-                                    notes.push("reads back differently".into());
+                                    // Where the read-back text first differs.
+                                    let want: Vec<char> = format!("{prefix}{replacement}{suffix}").chars().collect();
+                                    let got: Vec<char> = al.text.chars().collect();
+                                    let at = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
+                                    let near = |t: &[char]| t[at.saturating_sub(12)..(at + 12).min(t.len())].iter().collect::<String>();
+                                    notes.push(format!("reads back differently at {at}: want {:?} got {:?}", near(&want), near(&got)));
                                 }
                                 if !place {
                                     notes.push("moved or resized".into());
