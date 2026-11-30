@@ -435,7 +435,7 @@ fn all_text(lines: &[OcrLine]) -> String {
 /// (at least 60% of a run's box inside a line's box, 2 pt around it).
 /// Returns the bytes and how many runs went.
 pub(crate) fn without_invisible_text(input: &[u8], page: u32, lines: &[OcrLine]) -> Result<(Vec<u8>, usize), EditorError> {
-    use crate::content_objects::{edit_object, page_content_objects, ContentObjectKind, ObjectEdit};
+    use crate::content_objects::{edit_object, page_content_objects_with_invisible, ContentObjectKind, ObjectEdit};
     let areas: Vec<[f64; 4]> = lines
         .iter()
         .map(|l| [l.rect.x - 2.0, l.rect.y - 2.0, l.rect.x + l.rect.width + 2.0, l.rect.y + l.rect.height + 2.0])
@@ -456,7 +456,7 @@ pub(crate) fn without_invisible_text(input: &[u8], page: u32, lines: &[OcrLine])
     let mut removed = 0;
     for _ in 0..3 {
         let document = overlay::load(&bytes)?;
-        let mut targets: Vec<_> = page_content_objects(&document, page)?
+        let mut targets: Vec<_> = page_content_objects_with_invisible(&document, page)?
             .objects
             .into_iter()
             .filter(|o| o.selector.kind == ContentObjectKind::Text && o.render_mode == Some(3) && under(o.bounds))

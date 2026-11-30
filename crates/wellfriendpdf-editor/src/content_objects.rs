@@ -1248,7 +1248,7 @@ impl Walker<'_> {
     /// A `q … Q` that drew two or more objects becomes a group (not the
     /// block that wraps a whole page, nor one that covers nearly all of it).
     fn group(&mut self, container: &Container<'_>, q: usize, end: usize, mark: (usize, usize, usize), saved: &State, depth: usize) {
-        let members = self.since(mark);
+        let members: Vec<&ContentObject> = self.since(mark).into_iter().filter(|m| !m.has("invisible")).collect();
         if members.len() < 2 {
             return;
         }
@@ -1268,7 +1268,7 @@ impl Walker<'_> {
     }
 
     fn layer_group(&mut self, container: &Container<'_>, start: usize, end: usize, mark: (usize, usize, usize), at_start: &State, layer: String) {
-        let members = self.since(mark);
+        let members: Vec<&ContentObject> = self.since(mark).into_iter().filter(|m| !m.has("invisible")).collect();
         if members.is_empty() {
             return;
         }
@@ -1379,7 +1379,9 @@ impl Walker<'_> {
                         let w0 = font.width(code);
                         let glyph = [0.0, font.descent * tfs + state.text.ts, w0 * tfs * th, font.ascent * tfs + state.text.ts];
                         let page_box = transform_box(mul(text.tm, ctm), glyph);
-                        if visible && page_box.iter().all(|v| v.is_finite()) && (glyph[2] - glyph[0]).abs() > 0.0 {
+                        // Invisible text (an OCR layer, Tr 3) is listed for the
+                        // editor's own use only (see `page_content_objects`).
+                        if (visible || mode == 3) && page_box.iter().all(|v| v.is_finite()) && (glyph[2] - glyph[0]).abs() > 0.0 {
                             boxes.push(page_box);
                         }
                         if (4..=7).contains(&mode) && page_box.iter().all(|v| v.is_finite()) {
@@ -1497,6 +1499,9 @@ impl Walker<'_> {
             }
             if !run.decodable {
                 traits.push("undecodable");
+            }
+            if run.render_mode == 3 {
+                traits.push("invisible");
             }
             if run.font.coloured_glyphs {
                 traits.push("colouredGlyphs");
@@ -1660,6 +1665,14 @@ fn shading_bbox(document: &Document, resources: Option<&Dictionary>, name: &[u8]
 /// Every visible object of `page`: images, inline images, paths, shadings,
 /// then text runs, then groups and layers.
 pub fn page_content_objects(document: &Document, page: u32) -> Result<PageContentObjects, EditorError> {
+    read_page(document, page).map(|(mut objects, _)| {
+        objects.objects.retain(|o| !o.has("invisible"));
+        objects
+    })
+}
+
+/// [`page_content_objects`] with the invisible text runs (an OCR layer).
+pub(crate) fn page_content_objects_with_invisible(document: &Document, page: u32) -> Result<PageContentObjects, EditorError> {
     read_page(document, page).map(|(objects, _)| objects)
 }
 
