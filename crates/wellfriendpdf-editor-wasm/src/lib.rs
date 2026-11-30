@@ -162,6 +162,15 @@ impl PdfEditorSession {
         serde_json::to_string(&annotations).map_err(js_err)
     }
 
+    /// The signature fields drawn on the pages, as JSON
+    /// `[{name, page, rect: [x0, y0, x1, y1], signed}]` (QF-9121): the editor
+    /// badges signed fields and offers empty ones for signing.
+    #[wasm_bindgen(js_name = signatureFields)]
+    pub fn signature_fields(&self) -> Result<String, JsValue> {
+        let fields = wellfriendpdf_editor::signature_fields::signature_fields(&self.bytes).map_err(editor_err)?;
+        serde_json::to_string(&fields).map_err(js_err)
+    }
+
     /// Make a library font available to added text and substitutions.
     #[wasm_bindgen(js_name = registerFont)]
     pub fn register_font(&mut self, id: &str, bytes: &[u8]) -> bool {
@@ -244,6 +253,23 @@ impl PdfEditorSession {
     pub fn byte_length(&self) -> usize {
         self.bytes.len()
     }
+}
+
+/// Verify every digital signature of `bytes` offline, at `now_unix` (seconds;
+/// the browser has no system clock the engine can read): the ByteRange
+/// layout, the digest of the signed bytes, the CMS signature, whether bytes
+/// were appended after signing (`coverage`, `signed_revision_end`) and the
+/// signer certificate, timestamp and embedded long-term validation material.
+/// No trust anchors are configured here, so `trust` is `not_verified`: chain
+/// trust and online revocation are the server validator's job. Returns the
+/// engine's `SignatureReport` list as JSON (snake_case fields).
+#[wasm_bindgen(js_name = verifySignatures)]
+pub fn verify_signatures(bytes: &[u8], now_unix: f64) -> Result<String, JsValue> {
+    let document = wellfriendpdf_engine::PdfDocument::open_bytes(bytes.to_vec()).map_err(js_err)?;
+    let options = wellfriendpdf_engine::VerifyOptions::default()
+        .with_validation_time_unix(now_unix.max(0.0) as u64);
+    let reports = wellfriendpdf_engine::verify_signatures_with_options(&document, &options).map_err(js_err)?;
+    serde_json::to_string(&reports).map_err(js_err)
 }
 
 /// Undo (`forward = false`) or redo an object-level delta on `bytes`
