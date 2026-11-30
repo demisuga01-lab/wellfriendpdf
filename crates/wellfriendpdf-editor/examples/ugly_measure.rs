@@ -13,7 +13,7 @@
 //!   unchanged.
 //!
 //! ```text
-//! cargo run --release -p wellfriendpdf-editor --example ugly_measure -- CORPUS_DIR [--json OUT]
+//! cargo run --release -p wellfriendpdf-editor --example ugly_measure -- CORPUS_DIR [--json OUT] [--raw] [--fonts DIR]
 //! ```
 
 use std::path::PathBuf;
@@ -78,13 +78,25 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = PathBuf::from(args.first().expect("usage: ugly_measure CORPUS_DIR [--json OUT]"));
     let json_out = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
+    let raw_mode = args.iter().any(|a| a == "--raw");
     let truth: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
-    let fonts = library();
+    let mut fonts = library();
+    // Script faces for the edits of non-Latin samples (`--fonts DIR`).
+    let script_fonts = args.iter().position(|a| a == "--fonts").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    if let Some(dir) = &script_fonts {
+        for (id, file) in [("noto-sans-devanagari", "NotoSansDevanagari-Regular.ttf"), ("noto-sans-bengali", "NotoSansBengali-Regular.ttf"), ("noto-sans-sc", "NotoSansSC-Regular.ttf")] {
+            if let Ok(bytes) = std::fs::read(dir.join(file)) {
+                fonts.insert(id, bytes);
+            }
+        }
+    }
     let mut rows = Vec::new();
-    println!("{:<28} {:>6} {:>6} {:>9} {:>8}  notes", "file", "read%", "prec%", "outside", "kept");
+    println!("{:<28} {:>6} {:>6} {:>6} {:>9} {:>8}  notes", "file", "read%", "prec%", "words%", "outside", "kept");
     for entry in &truth {
         let file = entry["file"].as_str().unwrap();
-        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let raw = std::fs::read(dir.join(file)).unwrap();
+        // As the editor session opens it (`--raw`: the bytes as they are).
+        let bytes = if raw_mode { raw } else { wellfriendpdf_editor::recognise::with_recognised_text(&raw) };
         let lines: Vec<String> = entry["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect();
         let mut notes = Vec::new();
         let layout = match PageTextLayout::from_bytes(&bytes, 1) {
@@ -94,7 +106,30 @@ fn main() {
                 None
             }
         };
-        let got: Vec<char> = layout.as_ref().map(|l| letters(&l.text)).unwrap_or_default();
+        // The text as a reader reads it: the lines in reading order.
+        let reading: String = layout
+            .as_ref()
+            .map(|l| l.reading_order.iter().map(|&i| l.text_in(l.lines[i].range)).collect::<Vec<_>>().join("
+"))
+            .unwrap_or_default();
+        let got: Vec<char> = letters(&reading);
+        // Words read as words: each truth word found as a whole token.
+        let mut tokens: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for token in reading.split_whitespace() {
+            *tokens.entry(token).or_default() += 1;
+        }
+        let truth_words: Vec<String> = lines.iter().flat_map(|l| l.split_whitespace().map(str::to_owned)).collect();
+        let words_found = truth_words
+            .iter()
+            .filter(|w| match tokens.get_mut(w.as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            })
+            .count();
+        let words = 100.0 * words_found as f64 / truth_words.len().max(1) as f64;
         let expected: usize = lines.iter().map(|l| letters(l).len()).sum();
         let found: usize = lines.iter().map(|l| matched(&letters(l), &got)).sum();
         let read = 100.0 * found as f64 / expected.max(1) as f64;
@@ -116,7 +151,18 @@ fn main() {
                 None => notes.push("word not found".into()),
                 Some(start) => {
                     let end = start + target.len();
-                    let family = if file.contains("arabic") { "dejavu-sans-regular" } else { "liberation-serif-regular" };
+                    let non_latin = |c: char| !c.is_ascii();
+                    let family = if file.contains("arabic") {
+                        "dejavu-sans-regular"
+                    } else if file.contains("devanagari") {
+                        "noto-sans-devanagari"
+                    } else if file.contains("cjk") {
+                        "noto-sans-sc"
+                    } else if replacement.chars().any(non_latin) {
+                        "noto-sans-bengali"
+                    } else {
+                        "liberation-serif-regular"
+                    };
                     let operation = EditorOperation::ReplaceText {
                         page: 1,
                         start,
@@ -207,15 +253,16 @@ fn main() {
             }
         }
         println!(
-            "{:<28} {:>6.1} {:>6.1} {:>9} {:>8}  {}",
+            "{:<28} {:>6.1} {:>6.1} {:>6.1} {:>9} {:>8}  {}",
             file.trim_end_matches(".pdf"),
             read,
             precision,
+            words,
             outside.map_or("-".to_owned(), |c| c.to_string()),
             kept.map_or("-".to_owned(), |k| if k { "yes".into() } else { "no".into() }),
             notes.join("; ")
         );
-        rows.push(json!({ "file": file, "read": read, "precision": precision, "outside": outside, "kept": kept, "notes": notes, "text": layout.as_ref().map(|l| l.text.clone()) }));
+        rows.push(json!({ "file": file, "read": read, "precision": precision, "words": words, "outside": outside, "kept": kept, "notes": notes, "text": layout.as_ref().map(|l| l.text.clone()) }));
     }
     if let Some(path) = json_out {
         std::fs::write(path, serde_json::to_string_pretty(&rows).unwrap()).unwrap();

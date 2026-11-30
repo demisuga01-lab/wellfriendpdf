@@ -7,8 +7,9 @@
 //! ```
 //!
 //! Fonts come from the engine's bundled faces (Liberation, DejaVu); `--fonts`
-//! names a directory with `NotoSansDevanagari-Regular.ttf` and
-//! `NotoSansSC-Regular.ttf` (or `.otf`) for the Devanagari and CJK samples,
+//! names a directory with `NotoSansDevanagari-Regular.ttf`,
+//! `NotoSansBengali-Regular.ttf` and `NotoSansSC-Regular.ttf` (or `.otf`)
+//! for the Devanagari, Assamese and CJK samples,
 //! which are skipped without it. Every font is subset; files are rebuilt
 //! byte for byte from the same inputs.
 //!
@@ -30,6 +31,8 @@
 //! | arabic, arabic-no-tounicode | shaped Arabic (DejaVu Sans) |
 //! | devanagari, devanagari-no-tounicode | shaped Devanagari (Noto Sans Devanagari) |
 //! | cjk, cjk-no-tounicode | Chinese (Noto Sans SC) |
+//! | tracemonkey | a real paper (engine fixture) whose words are spaced by TJ offsets only |
+//! | certificate-assamese | Assamese headings, an English district line drawn three times (fake bold), values drawn before their labels |
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -801,6 +804,47 @@ fn shaped(font: &[u8], lines: &[&str], rtl: bool) -> Vec<u8> {
     builder.to_bytes().expect("pdf")
 }
 
+/// A government certificate as an older web form generator writes it:
+/// Assamese headings (shaped Bengali script), English fields, the district
+/// line drawn three times with small offsets (fake bold), and the values
+/// drawn before their labels (content order is not reading order).
+fn certificate(bengali: &[u8]) -> (Vec<u8>, Vec<String>) {
+    use wellfriendpdf_engine::{AuthorPageSize, Color, PdfBuilder, TextStyle};
+    let mut builder = PdfBuilder::new();
+    let assamese = builder.register_font_bytes("Assamese", bengali.to_vec()).expect("font registers");
+    let bold = builder.register_font_bytes("SerifBold", font_bytes("LiberationSerif-Bold.ttf")).expect("font registers");
+    let body = builder.register_font_bytes("Serif", font_bytes("LiberationSerif-Regular.ttf")).expect("font registers");
+    let page = builder.add_page(AuthorPageSize::custom(595.0, 842.0));
+    let black = Color::device_rgb(0.0, 0.0, 0.0);
+    let heading_as = ["অসম চৰকাৰ", "উপায়ুক্তৰ কাৰ্যালয়", "আয়ৰ প্ৰমাণ পত্ৰ"];
+    for (i, line) in heading_as.iter().enumerate() {
+        page.draw_text(*line, 200.0, 780.0 - 26.0 * i as f64, &TextStyle::new(assamese, 16.0).fill(black.clone())).expect("draws");
+    }
+    let district = "OFFICE OF THE DEPUTY COMMISSIONER, NAGAON DISTRICT";
+    for dx in [0.0, 0.5, 1.1] {
+        page.draw_text(district, 90.0 + dx, 690.0, &TextStyle::new(bold, 13.0).fill(black.clone())).expect("draws");
+    }
+    page.draw_text("INCOME CERTIFICATE", 220.0, 664.0, &TextStyle::new(bold, 14.0).fill(black.clone())).expect("draws");
+    let fields = [("Name", "Rina Das"), ("Village", "Kampur"), ("Annual income", "Rs. 84,000"), ("Issued on", "12 March 2026")];
+    // Values first, labels after: the producer fills the form, then prints its labels.
+    for (i, (_, value)) in fields.iter().enumerate() {
+        page.draw_text(*value, 260.0, 600.0 - 22.0 * i as f64, &TextStyle::new(body, 12.0).fill(black.clone())).expect("draws");
+    }
+    for (i, (label, _)) in fields.iter().enumerate() {
+        page.draw_text(format!("{label}:"), 90.0, 600.0 - 22.0 * i as f64, &TextStyle::new(bold, 12.0).fill(black.clone())).expect("draws");
+    }
+    page.draw_text("প্ৰমাণ পত্ৰখন সঠিক বুলি প্ৰমাণিত কৰা হয়", 90.0, 480.0, &TextStyle::new(assamese, 13.0).fill(black.clone())).expect("draws");
+    let bytes = builder.to_bytes().expect("pdf");
+    let mut truth: Vec<String> = heading_as.iter().map(|s| s.to_string()).collect();
+    truth.push(district.into());
+    truth.push("INCOME CERTIFICATE".into());
+    for (label, value) in fields {
+        truth.push(format!("{label}: {value}"));
+    }
+    truth.push("প্ৰমাণ পত্ৰখন সঠিক বুলি প্ৰমাণিত কৰা হয়".into());
+    (bytes, truth)
+}
+
 fn without_to_unicode(bytes: &[u8]) -> Vec<u8> {
     let mut doc = Document::load_mem(bytes).unwrap();
     for object in doc.objects.values_mut() {
@@ -851,6 +895,11 @@ fn main() {
             add("devanagari", (bytes.clone(), lines.iter().map(|s| s.to_string()).collect()), "दुनिया", "संसार");
             add("devanagari-no-tounicode", (without_to_unicode(&bytes), lines.iter().map(|s| s.to_string()).collect()), "दुनिया", "संसार");
         }
+        if let Some(path) = find("NotoSansBengali-Regular") {
+            let (bytes, truth) = certificate(&std::fs::read(path).unwrap());
+            add("certificate-assamese", (bytes.clone(), truth.clone()), "Kampur", "Raha");
+            add("certificate-assamese-edit-as", (bytes, truth), "চৰকাৰ", "চৰকাৰৰ");
+        }
         if let Some(path) = find("NotoSansSC-Regular") {
             let lines = ["你好世界，这是中文文本。", "编辑器必须读懂每一个字。"];
             let bytes = shaped(&std::fs::read(path).unwrap(), &lines, false);
@@ -858,6 +907,18 @@ fn main() {
             add("cjk-no-tounicode", (without_to_unicode(&bytes), lines.iter().map(|s| s.to_string()).collect()), "世界", "天下");
         }
     }
+    // A real paper whose words are placed by TJ offsets without space glyphs.
+    let tracemonkey = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/tests/fixtures/tracemonkey.pdf")).expect("fixture");
+    samples.push((
+        "tracemonkey".into(),
+        tracemonkey,
+        vec![
+            "Dynamic languages such as JavaScript are more difficult to compile than statically typed ones.".into(),
+            "Since no concrete type information is available, traditional compilers need to emit generic code".into(),
+        ],
+        "compile",
+        "compute",
+    ));
     let mut truth = Vec::new();
     for (name, bytes, lines, word, with) in &samples {
         std::fs::write(out.join(format!("{name}.pdf")), bytes).unwrap();
