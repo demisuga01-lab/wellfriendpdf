@@ -188,3 +188,45 @@ fn session_inserts_and_deletes_by_offset() {
         .text
         .starts_with("Hello world"));
 }
+
+#[test]
+fn text_drawn_over_itself_reads_once_and_edits_reach_every_copy() {
+    // A heading drawn three times 0.5 pt apart (fake bold), then body text.
+    let content = b"BT /F1 12 Tf 72 700 Td (NAGAON) Tj ET BT /F1 12 Tf 72.5 700 Td (NAGAON) Tj ET BT /F1 12 Tf 73 700 Td (NAGAON) Tj ET BT /F1 12 Tf 72 680 Td (District office) Tj ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    assert_eq!(layout.text, "NAGAONDistrict office");
+    assert_eq!(layout.overprints().len(), 2);
+    assert_eq!(layout.glyphs.iter().filter(|g| g.text == "N").count(), 1);
+    // "GAO" is edited in the drawn text and in both copies (model offsets).
+    assert_eq!(layout.model_ranges([2, 5]), vec![[2, 5], [8, 11], [14, 17]]);
+    // Text after the copies maps past them.
+    assert_eq!(layout.model_ranges([6, 14]), vec![[18, 26]]);
+    assert_eq!(layout.reading_order, vec![0, 1]);
+}
+
+#[test]
+fn reading_order_follows_the_page_not_the_content() {
+    // Values drawn before their labels on the same baselines.
+    let content = b"BT /F1 12 Tf 200 700 Td (Rina) Tj 0 -20 Td (Kampur) Tj ET BT /F1 12 Tf 72 700 Td (Name:) Tj 0 -20 Td (Village:) Tj ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    let order: Vec<String> = layout.reading_order.iter().map(|&i| layout.text_in(layout.lines[i].range)).collect();
+    assert_eq!(order, ["Name:", "Rina", "Village:", "Kampur"]);
+}
+
+#[test]
+fn words_set_apart_by_positioning_read_with_spaces_that_edit_as_insertion_points() {
+    // Words spaced by TJ offsets, letters spaced by Tc: no space glyphs.
+    let content = b"BT /F1 12 Tf 1 Tc 72 700 Td [(Hello) -300 (world) -280 (again)] TJ ET";
+    let layout = PageTextLayout::from_bytes(&fixture(content), 1).expect("layout");
+    assert_eq!(layout.text, "Hello world again");
+    assert!(layout.has_virtual_text());
+    // "world" is model [5, 10]; the virtual space before it is an insertion point.
+    assert_eq!(layout.model_ranges([6, 11]), vec![[5, 10]]);
+    assert_eq!(layout.model_ranges([5, 6]), vec![[5, 5]]);
+    assert_eq!(layout.model_text_in([5, 10]), "world");
+    // Glyph ranges index the layout text.
+    let w = layout.glyphs.iter().find(|g| g.text == "w").unwrap();
+    assert_eq!(w.range, [6, 7]);
+    // Letter-spacing alone (1 Tc) adds no spaces inside words.
+    assert!(!layout.text.contains("H e"));
+}
