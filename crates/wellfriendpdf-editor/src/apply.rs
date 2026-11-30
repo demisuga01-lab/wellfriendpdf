@@ -47,6 +47,13 @@ pub struct OperationReport {
     /// The two parts of text continued on the next page, for the text check.
     #[serde(skip)]
     pub continued: Option<crate::overflow::Continued>,
+    /// The annotation an `addAnnotation` created or an `editAnnotation`
+    /// edited (`{number, generation}`; `null` when the edit deleted it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<serde_json::Value>,
+    /// A batch's reports, one per operation in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<OperationReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -465,9 +472,12 @@ pub fn apply_operation(
             label,
             color,
             author,
+            opacity,
+            line_width,
+            blend,
         } => {
             report.changed_region = Some(bounds(rect));
-            crate::annotations::add_annotation(
+            let (out, id) = crate::annotations::add_annotation(
                 input,
                 *page,
                 *kind,
@@ -478,7 +488,50 @@ pub fn apply_operation(
                 label.as_deref(),
                 color,
                 author.as_deref(),
-            )?
+                *opacity,
+                *line_width,
+                *blend,
+            )?;
+            report.annotation = Some(json!({ "number": id.0, "generation": id.1 }));
+            out
+        }
+        EditorOperation::EditAnnotation { page, annotation, edit } => {
+            let (out, kept, region) = crate::annotations::edit_annotation(input, *page, *annotation, edit, allow, &mut report.notes)?;
+            report.annotation = Some(match kept {
+                Some(id) => json!({ "number": id.0, "generation": id.1 }),
+                None => serde_json::Value::Null,
+            });
+            report.changed_region = Some(region);
+            out
+        }
+        EditorOperation::Batch { operations } => {
+            crate::batch::apply_batch(input, operations, fonts, allow, &mut report)?
+        }
+        EditorOperation::RestyleTextRange {
+            page,
+            start,
+            end,
+            expected,
+            font,
+            size,
+            color,
+            bold,
+            italic,
+            underline,
+        } => {
+            let restyle = crate::text_range::RangeStyle {
+                page: *page,
+                start: *start,
+                end: *end,
+                expected,
+                font: font.as_deref(),
+                size: *size,
+                color: color.clone(),
+                bold: *bold,
+                italic: *italic,
+                underline: underline.unwrap_or(false),
+            };
+            crate::text_range::restyle_range(input, &restyle, fonts, &mut report)?
         }
         EditorOperation::AddTextLayer { page, lines, font } => {
             crate::text_layer::add_text_layer(input, *page, lines, font.as_deref(), fonts, &mut report)?
@@ -495,6 +548,29 @@ pub fn apply_operation(
             };
             editor.save_to_bytes(EditMode::FullRewrite)?
         }
+    };
+    // Every content stream keeps its original bytes outside the operators
+    // the edit changed (QF-9004); what an edit removed (a redaction's glyphs)
+    // is in those operators, so it stays removed. A batch's operations were
+    // each kept already.
+    let bytes = match operation {
+        EditorOperation::Batch { .. } => bytes,
+        // A redaction keeps the spliced bytes only when they read back with
+        // nothing under the area, like the rewrite it came from.
+        EditorOperation::Redact { page, rect, .. } => {
+            // The rewrite writes every number to four decimals.
+            let kept = crate::content_bytes::preserve_within(input, bytes.clone(), 1e-4);
+            let area = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+            let clear = PageTextLayout::from_bytes(&kept, *page as usize).is_ok_and(|layout| {
+                !layout.glyphs.iter().any(|g| {
+                    !g.text.trim().is_empty() && g.bbox[0] < area[2] && g.bbox[2] > area[0] && g.bbox[1] < area[3] && g.bbox[3] > area[1]
+                })
+            });
+            if clear { kept } else { bytes }
+        }
+        // Page structure renumbers pages and rewrites no content.
+        other if other.restructures_pages() => bytes,
+        _ => crate::content_bytes::preserve(input, bytes),
     };
     // No text operation may lose the words it was asked to show.
     crate::overflow::ensure_kept(input, &bytes, operation, fonts, &report)?;

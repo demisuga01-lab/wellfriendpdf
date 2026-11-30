@@ -9,6 +9,9 @@
 
 pub mod annotations;
 pub mod apply;
+pub mod batch;
+#[doc(hidden)]
+pub mod content_bytes;
 pub mod content_objects;
 pub mod delta;
 pub mod error;
@@ -26,6 +29,7 @@ pub mod protocol;
 pub mod restyle;
 pub mod text_layer;
 mod text_fonts;
+pub mod text_range;
 mod scratch;
 pub mod windows;
 

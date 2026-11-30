@@ -98,7 +98,7 @@ impl WindowedList {
             };
             list.validate()?;
             for operation in &window.operations {
-                if operation.restructures_pages() || operation.page() > 1 {
+                if operation.restructures_pages() || operation.max_page() > 1 {
                     return Err(invalid("window operations edit their own page (page 1) only"));
                 }
             }
@@ -121,9 +121,17 @@ impl WindowedList {
 
     /// Whether a window redacts: the save is then a full rewrite.
     pub fn redacts(&self) -> bool {
-        self.windows
-            .iter()
-            .any(|w| w.operations.iter().any(|o| matches!(o, crate::ops::EditorOperation::Redact { .. })))
+        self.windows.iter().any(|w| w.operations.iter().any(|o| !redaction_rects(o).is_empty()))
+    }
+}
+
+/// The areas an operation (or the operations of a batch) redacts.
+fn redaction_rects(operation: &crate::ops::EditorOperation) -> Vec<crate::ops::Rect> {
+    use crate::ops::EditorOperation;
+    match operation {
+        EditorOperation::Redact { rect, .. } => vec![*rect],
+        EditorOperation::Batch { operations } => operations.iter().flat_map(redaction_rects).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -223,7 +231,6 @@ pub fn plan_windows(
     font_dir: PathBuf,
     allow_signature_invalidation: bool,
 ) -> Result<WindowedSave, EditorError> {
-    use crate::ops::EditorOperation;
     list.validate()?;
     let signed = crate::windows::signed_lazily(engine);
     if signed && !allow_signature_invalidation {
@@ -251,8 +258,10 @@ pub fn plan_windows(
         };
         let mut bytes = source.clone();
         for operation in &window.operations {
-            if let EditorOperation::Redact { rect, .. } = operation {
-                runs.extend(redacted_runs(&bytes, rect));
+            // A redaction inside a batch is read against the window before
+            // the batch, like the batch's other selectors.
+            for rect in redaction_rects(operation) {
+                runs.extend(redacted_runs(&bytes, &rect));
                 if window.insert.is_none() {
                     redacted.insert(window.page);
                 }
@@ -494,6 +503,25 @@ pub fn run_index_stdin() -> i32 {
     envelope(read_command::<WindowCommand>().and_then(|command| {
         let engine = wellfriendpdf_engine::ContentEngine::open_path(&command.input_path)?;
         Ok(serde_json::to_value(crate::windows::index(&engine)?).unwrap_or_default())
+    }))
+}
+
+/// `pdf-editor-annotations`: the annotations of `page` (`{page,
+/// annotations}`, the same JSON as the browser session's `pageAnnotations`).
+pub fn run_annotations_stdin() -> i32 {
+    envelope(read_command::<WindowCommand>().and_then(|command| {
+        let page = command
+            .page
+            .ok_or_else(|| EditorError::new("EDITOR_OPERATION_INVALID", "page is required"))?;
+        let metadata = std::fs::metadata(&command.input_path)
+            .map_err(|_| EditorError::new("EDITOR_IO_FAILED", "the input is unavailable"))?;
+        if !metadata.is_file() || metadata.len() > MAX_INPUT_BYTES {
+            return Err(EditorError::new("EDITOR_IO_FAILED", "the input is unavailable or too large"));
+        }
+        let input = std::fs::read(&command.input_path)
+            .map_err(|_| EditorError::new("EDITOR_IO_FAILED", "the input is unavailable"))?;
+        let listed = crate::annotations::page_annotations(&input, page)?;
+        Ok(serde_json::to_value(listed).unwrap_or_default())
     }))
 }
 

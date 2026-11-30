@@ -35,7 +35,11 @@ const DEFAULT_OBJECT_STREAM_CACHE_LIMIT: usize = 4096;
 /// streams, without letting large hostile streams grow the cache unboundedly.
 const MAX_CACHED_OBJECT_STREAM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_XREF_CHAIN_DEPTH: usize = 256;
-const MAX_XREF_ENTRIES: usize = MAX_FALLBACK_XREF_OBJECTS;
+/// Cross-reference entries a document may declare: the intake policy's
+/// maximum object count (`maxObjects`, 1,000,000). A valid file with more
+/// objects than the fallback scan's bound must still open; the scan of a
+/// damaged file keeps its own, lower bound.
+const MAX_XREF_ENTRIES: usize = 1_000_000;
 const MAX_OBJECT_STREAM_OBJECTS: usize = 200_000;
 const MAX_OBJECT_STREAM_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_OBJECT_STREAM_OBJECTS: usize = 200_000;
@@ -3885,6 +3889,19 @@ trailer
             xref.get(&(1, 0)),
             Some(XrefEntry::Uncompressed { offset: 15 })
         ));
+    }
+
+    #[test]
+    fn classic_xref_admits_the_policy_maximum_and_no_more() {
+        let mut xref = crate::fast_hash::ObjectMap::default();
+        let within = b"xref\n0 1000000\ntrailer\n";
+        // The subsection's size is checked before its entries are read.
+        let error = read_classic_xref(within, 0, &mut xref).unwrap_err().to_string();
+        assert!(!error.contains("beyond the remaining limit"), "{error}");
+        let mut xref = crate::fast_hash::ObjectMap::default();
+        let beyond = b"xref\n0 1000001\ntrailer\n";
+        let error = read_classic_xref(beyond, 0, &mut xref).unwrap_err().to_string();
+        assert!(error.contains("beyond the remaining limit"), "{error}");
     }
 
     #[test]

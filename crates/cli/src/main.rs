@@ -651,6 +651,9 @@ enum Commands {
     /// Interactive editor: write the one-page window of a page (JSON command
     /// `{input_path, output_path, page}` on stdin).
     PdfEditorWindow,
+    /// Interactive editor: the annotations of a page (JSON command
+    /// `{input_path, page}` on stdin), as the browser's `pageAnnotations`.
+    PdfEditorAnnotations,
     /// Emit shared SDK feature, codec, scheduler, corpus, and fuzz capability report
     FeatureReport(FeatureReportArgs),
     /// Emit canonical lazy document-view boundary JSON
@@ -4824,6 +4827,10 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Commands::PdfEditorWindow => {
             let code = wellfriendpdf_editor::protocol::run_window_stdin();
+            std::process::exit(code);
+        }
+        Commands::PdfEditorAnnotations => {
+            let code = wellfriendpdf_editor::protocol::run_annotations_stdin();
             std::process::exit(code);
         }
         Commands::PdfEdit => {
