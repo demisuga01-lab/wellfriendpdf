@@ -432,7 +432,7 @@ fn all_text(lines: &[OcrLine]) -> String {
 }
 
 fn upright(input: &[u8], page: u32) -> Result<PageTextLayout, EditorError> {
-    let layout = PageTextLayout::from_bytes(input, page as usize)?;
+    let layout = crate::overlay::layout(input, page as usize)?;
     if layout.rotation % 360 != 0 {
         return Err(EditorError::new(
             "EDITOR_OCR_ROTATED_PAGE",

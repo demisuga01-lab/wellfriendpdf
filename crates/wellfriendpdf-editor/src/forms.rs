@@ -54,7 +54,7 @@ pub(crate) fn edit_in_form(
     let edited = edit(&scratch, scratch_page, report)?;
     // The form's box clips what it draws: it grows to hold the edited text
     // (a larger size or a longer line) so no glyph is cut off.
-    let drawn = PageTextLayout::from_bytes(&edited, scratch_page as usize)?
+    let drawn = crate::overlay::layout(&edited, scratch_page as usize)?
         .glyphs
         .iter()
         .filter(|g| !g.text.trim().is_empty() && !g.invisible)

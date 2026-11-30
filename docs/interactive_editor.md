@@ -45,6 +45,27 @@ before every apply (`apply::host_independent`).
   editor origin and the lock of a signed signature field), `apply`,
   `setBytes`, `bytes`. The CLI's `pdf-editor-annotations` reads
   `{input_path, page}` and prints the same JSON.
+- `renderRegion(page, dpi, rectJson)` renders only a rectangle of a page:
+  `rectJson` is `{x, y, width, height}` in user space (an operation report's
+  `changedRegion` `[x0, y0, x1, y1]` becomes `{x: x0, y: y0, width: x1 - x0,
+  height: y1 - y0}`). It returns `{x, y, width, height, data}`: the region's
+  pixel offset in the full page bitmap at that dpi, its size and its RGBA
+  pixels, exactly the full render's pixels there (the retained display list
+  replays the tile; a page it cannot replay is rendered whole and cropped).
+  The region is grown by two pixels for anti-aliasing and clipped to the
+  page; `null` when it misses the page. After an edit the editor patches its
+  page bitmap with it instead of rendering the page again
+  (`render::region_tile`, `render::render_tile`).
+- Parsed documents and page text layouts are kept per input (by content,
+  `overlay::parse`, `overlay::layout`): one edit reads its input, its output
+  and the page layout several times (the operation, its checks, the undo
+  delta, `textLayout` afterwards) and each is built once. Reads share the
+  parsed document; a copy is made only to change it. Annotation and link
+  edits share their input's layouts (annotations are not page text).
+- After `apply` and `applyDelta` the session keeps its render cache and
+  drops only what the delta's objects affect (`render::carry_cache`; a
+  fresh cache when an object of the old document moved in the engine's
+  object order), so the render after an edit reuses fonts and images.
 - `fonts::page_fonts` names each font resource's family, subset/embedding and
   the metric-compatible or same-family library face.
 
