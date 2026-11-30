@@ -603,14 +603,14 @@ fn is_wellfriend(document: &Document, dict: &Dictionary) -> bool {
 
 fn quads_of(document: &Document, dict: &Dictionary) -> Vec<[f64; 8]> {
     let values = dict.get(b"QuadPoints").map(|q| numbers(document, q)).unwrap_or_default();
-    values.chunks_exact(8).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).collect()
+    values.as_chunks::<8>().0.to_vec()
 }
 
 fn ink_of(document: &Document, dict: &Dictionary) -> Vec<Vec<[f64; 2]>> {
     match dict.get(b"InkList").ok().map(|o| resolve(document, o)) {
         Some(Object::Array(strokes)) => strokes
             .iter()
-            .map(|stroke| numbers(document, stroke).chunks_exact(2).map(|p| [p[0], p[1]]).collect())
+            .map(|stroke| numbers(document, stroke).as_chunks::<2>().0.to_vec())
             .collect(),
         _ => Vec::new(),
     }
@@ -923,6 +923,10 @@ fn delete(document: &mut Document, page_object: ObjectId, annotation: ObjectId) 
     Ok(())
 }
 
+/// An edited document, the annotation (`None` when deleted) and the region
+/// that changed.
+pub type Edited = (Vec<u8>, Option<ObjectId>, [f64; 4]);
+
 /// Apply `edit` to the annotation `reference` of `page`. Returns the new
 /// bytes, the annotation (`None` when it was deleted) and the region that
 /// changed.
@@ -933,7 +937,7 @@ pub fn edit_annotation(
     edit: &AnnotationEdit,
     allow_signature_invalidation: bool,
     notes: &mut Vec<String>,
-) -> Result<(Vec<u8>, Option<ObjectId>, [f64; 4]), EditorError> {
+) -> Result<Edited, EditorError> {
     let mut document = load(input)?;
     let page_object = page_id(&document, page)?;
     let id: ObjectId = reference.into();
