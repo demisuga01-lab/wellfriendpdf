@@ -10,7 +10,8 @@
 pub mod annotations;
 pub mod apply;
 pub mod batch;
-mod content_bytes;
+#[doc(hidden)]
+pub mod content_bytes;
 pub mod content_objects;
 pub mod delta;
 pub mod error;

@@ -549,6 +549,29 @@ pub fn apply_operation(
             editor.save_to_bytes(EditMode::FullRewrite)?
         }
     };
+    // Every content stream keeps its original bytes outside the operators
+    // the edit changed (QF-9004); what an edit removed (a redaction's glyphs)
+    // is in those operators, so it stays removed. A batch's operations were
+    // each kept already.
+    let bytes = match operation {
+        EditorOperation::Batch { .. } => bytes,
+        // A redaction keeps the spliced bytes only when they read back with
+        // nothing under the area, like the rewrite it came from.
+        EditorOperation::Redact { page, rect, .. } => {
+            // The rewrite writes every number to four decimals.
+            let kept = crate::content_bytes::preserve_within(input, bytes.clone(), 1e-4);
+            let area = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+            let clear = PageTextLayout::from_bytes(&kept, *page as usize).is_ok_and(|layout| {
+                !layout.glyphs.iter().any(|g| {
+                    !g.text.trim().is_empty() && g.bbox[0] < area[2] && g.bbox[2] > area[0] && g.bbox[1] < area[3] && g.bbox[3] > area[1]
+                })
+            });
+            if clear { kept } else { bytes }
+        }
+        // Page structure renumbers pages and rewrites no content.
+        other if other.restructures_pages() => bytes,
+        _ => crate::content_bytes::preserve(input, bytes),
+    };
     // No text operation may lose the words it was asked to show.
     crate::overflow::ensure_kept(input, &bytes, operation, fonts, &report)?;
     Ok((bytes, report))

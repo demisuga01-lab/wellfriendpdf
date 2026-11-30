@@ -22,6 +22,15 @@ preview is the saved result; applying a list twice yields identical bytes.
 | `batch` | `batch.rs`: operations applied in order as one (one report with `reports`, one delta). Object selectors and text ranges inside name the page before the batch: object listings are aligned after each operation (unchanged operators keep their identity; an edited object is the new object in its place) and text ranges are mapped through each change to the page text. |
 | `restyleTextRange` | `text_range.rs`: colour, underline, size, font, bold or italic of `[start, end)` only. The range's glyphs are found in the show operators by position and text and each run is rewritten in its own text object; the pen returns to where the run ended, so everything else stays in place (a wider run with text after it on the line is condensed to its width). Replaced operators are spliced into the stream's bytes (`content_bytes.rs`), so no other operator is re-encoded. |
 
+After every operation but a batch (whose operations each do it) and page
+structure, `content_bytes::preserve` gives each content stream (page contents
+and Form XObjects) its original bytes outside the operators the operation
+changed: the operator sequences are diffed (Myers, both directions, the one
+with fewer runs kept), only the changed runs are written, an inserted
+operator equal to an existing one reuses its bytes, and the result must read
+back as exactly the operation's operators. `tests/byte_exact.rs` checks that
+no pixel outside an edit changes for every content-editing kind.
+
 Fonts come only from the caller's library (`FontSource`: `MemoryFonts` in the
 browser, `DirectoryFonts` on the server); host-installed fonts are disabled
 before every apply (`apply::host_independent`).

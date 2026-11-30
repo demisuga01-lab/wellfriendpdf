@@ -5,6 +5,12 @@ stability policy in `docs/stability.md`.
 
 ## Unreleased
 
+- Editor: every operation keeps each content stream's original bytes
+  outside the operators it changed (object moves, recolours, deletes,
+  stacking order, text object edits, replaced text, restyles, redactions
+  and image edits). Re-encoding a stream had passed every number through a
+  32-bit float, which moved edges elsewhere on the page by a fraction of a
+  pixel; no pixel outside an edit changes now.
 - Editor: `pageAnnotations` lists a page's annotations (also the CLI's
   `pdf-editor-annotations`); `addAnnotation` takes `opacity`, `lineWidth`,
   `blend` and the freehand highlighter kind `highlightInk`;
