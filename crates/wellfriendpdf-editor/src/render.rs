@@ -31,6 +31,26 @@ pub fn region_tile(engine: &ContentEngine, page: usize, dpi: u32, rect: [f64; 4]
     Ok(Some(RenderTile { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 }))
 }
 
+/// Keep a render cache across an edit. `changed` are the objects the edit
+/// wrote (an undo delta's entries). The engine's source identities number
+/// the objects in order, so the cache's entries stay attributable only when
+/// every object of the old document keeps its place (the edit only changed
+/// or appended objects); then exactly the renders that depend on a changed
+/// object are dropped. Otherwise the cache starts again. Returns whether the
+/// cache was kept.
+pub fn carry_cache(old: &ContentEngine, new: &ContentEngine, cache: &mut RenderDocumentCache, changed: &[(u32, u16)]) -> bool {
+    let before = old.canonical_document().object_identities();
+    let after = new.canonical_document().object_identities();
+    let kept = before.len() <= after.len()
+        && before.iter().zip(after).all(|(a, b)| a.number == b.number && a.generation == b.generation && a.id == b.id);
+    if kept {
+        new.invalidate_render_cache_for_changed_objects(cache, changed);
+    } else {
+        *cache = RenderDocumentCache::new();
+    }
+    kept
+}
+
 /// `image` cut to `tile`.
 fn crop(image: &RawImage, tile: RenderTile) -> RawImage {
     let channels = image.channels as usize;

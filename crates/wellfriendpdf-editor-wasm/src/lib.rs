@@ -224,11 +224,27 @@ impl PdfEditorSession {
         // The history step keeps what changed, not the document (undo and
         // redo restore those objects). `None` when either side cannot be
         // read as an object graph: the worker then keeps snapshots.
-        self.last_delta = wellfriendpdf_editor::delta::compute(&self.bytes, &bytes)
-            .ok()
-            .map(|delta| delta.to_bytes());
-        self.set_bytes(&bytes)?;
+        let delta = wellfriendpdf_editor::delta::compute(&self.bytes, &bytes).ok();
+        self.last_delta = delta.as_ref().map(|delta| delta.to_bytes());
+        self.replace(&bytes, delta.as_ref())?;
         serde_json::to_string(&report).map_err(js_err)
+    }
+
+    /// Open `bytes` as the current document. With the delta that produced
+    /// them, the render cache keeps everything the changed objects do not
+    /// affect (fonts, images, other pages), so the next render is quick.
+    fn replace(&mut self, bytes: &[u8], delta: Option<&wellfriendpdf_editor::delta::ObjectDelta>) -> Result<(), JsValue> {
+        let engine = ContentEngine::open_bytes(bytes.to_vec()).map_err(js_err)?;
+        match delta {
+            Some(delta) => {
+                let changed: Vec<(u32, u16)> = delta.entries.iter().map(|(id, _, _)| *id).collect();
+                wellfriendpdf_editor::render::carry_cache(&self.engine, &engine, &mut self.cache, &changed);
+            }
+            None => self.cache = RenderDocumentCache::new(),
+        }
+        self.engine = engine;
+        self.bytes = bytes.to_vec();
+        Ok(())
     }
 
     /// The object-level delta of the last `apply` (taken once).
@@ -241,7 +257,8 @@ impl PdfEditorSession {
     #[wasm_bindgen(js_name = applyDelta)]
     pub fn apply_delta(&mut self, delta: &[u8], forward: bool) -> Result<(), JsValue> {
         let bytes = apply_object_delta(&self.bytes, delta, forward)?;
-        self.set_bytes(&bytes)
+        let parsed = wellfriendpdf_editor::delta::ObjectDelta::from_bytes(delta).ok();
+        self.replace(&bytes, parsed.as_ref())
     }
 
     /// Replace the current document (undo/redo restores a snapshot).

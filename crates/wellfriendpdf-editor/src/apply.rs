@@ -584,6 +584,10 @@ pub fn apply_operation(
         | EditorOperation::RotatePage { .. } => bytes,
         _ => crate::content_bytes::preserve(input, bytes),
     };
+    // Annotations and links are not page text: the pages read as before.
+    if matches!(operation, EditorOperation::AddAnnotation { .. } | EditorOperation::EditAnnotation { .. } | EditorOperation::AddLink { .. }) {
+        crate::overlay::carry_layouts(input, &bytes);
+    }
     // No text operation may lose the words it was asked to show.
     crate::overflow::ensure_kept(input, &bytes, operation, fonts, &report)?;
     Ok((bytes, report))

@@ -144,9 +144,36 @@ mod layouts {
         });
         Ok(layout)
     }
+
+    /// The pages of `to` read as those of `from` (an edit that wrote no
+    /// content: annotations and links are not page text): their layouts are
+    /// shared.
+    pub(crate) fn carry(from: &[u8], to: &[u8]) {
+        if from.len() > MAX_INPUT_BYTES || to.len() > MAX_INPUT_BYTES {
+            return;
+        }
+        let (a, b) = (key(from, 0), key(to, 0));
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let copies: Vec<(Key, PageTextLayout)> = cache
+                .iter()
+                .filter(|(k, _)| (k.0, k.1, k.2) == (a.0, a.1, a.2))
+                .map(|(k, layout)| ((b.0, b.1, b.2, k.3), layout.clone()))
+                .collect();
+            for copy in copies {
+                if !cache.iter().any(|(k, _)| *k == copy.0) {
+                    cache.push(copy);
+                }
+            }
+            while cache.len() > MAX_ENTRIES {
+                cache.remove(0);
+            }
+        });
+    }
 }
 
 pub use layouts::layout;
+pub(crate) use layouts::carry as carry_layouts;
 
 pub fn load(bytes: &[u8]) -> Result<Document, EditorError> {
     let document = parse(bytes).map_err(|error| {
