@@ -169,6 +169,11 @@ pub struct PageTextLayout {
     /// content draws them in. [`Self::text`] keeps the content order, so
     /// edits stay where the producer put the text.
     pub reading_order: Vec<usize>,
+    /// Lines of microprint (text under 2.5 pt, such as the security
+    /// background of certificates): they come last in
+    /// [`Self::reading_order`] and a click selects them only away from
+    /// normal text.
+    pub background_lines: Vec<usize>,
     #[serde(skip)]
     chars: Vec<char>,
     /// Scalars of the page content's own text (before any form text).
@@ -310,10 +315,21 @@ impl PageTextLayout {
             page_chars,
             overprints,
             reading_order: Vec::new(),
+            background_lines: Vec::new(),
             model_chars,
             units,
         };
+        layout.background_lines = (0..layout.lines.len())
+            .filter(|&i| {
+                let line = &layout.lines[i];
+                let glyphs = &layout.glyphs[line.glyphs[0]..line.glyphs[1]];
+                let size = glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.font_size).fold(0.0_f64, f64::max);
+                size > 0.0 && size < MICROPRINT_SIZE
+            })
+            .collect();
         layout.reading_order = reading_order(&layout.lines, &layout.glyphs);
+        let background = layout.background_lines.clone();
+        layout.reading_order.sort_by_key(|i| background.binary_search(i).is_ok());
         for (index, line) in layout.lines.iter().enumerate() {
             for glyph in &mut layout.glyphs[line.glyphs[0]..line.glyphs[1]] {
                 glyph.line = index;
@@ -681,6 +697,19 @@ impl PageTextLayout {
     }
 
     fn nearest_line(&self, point: [f64; 2]) -> Option<usize> {
+        // Normal text within 6 pt wins over microprint under the click.
+        let normal = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.background_lines.binary_search(index).is_err())
+            .map(|(index, line)| (index, rect_distance(&line.bbox, point)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((index, distance)) = normal {
+            if distance <= 6.0 {
+                return Some(index);
+            }
+        }
         self.lines
             .iter()
             .enumerate()
@@ -825,16 +854,19 @@ fn form_placements(engine: &ContentEngine, page: &crate::document::PdfPage) -> R
     Ok(out)
 }
 
-/// Offsets (in `text`) where a word space is missing: consecutive glyphs of
-/// one line with no text between them, set apart by a gap wider than the
-/// line's letter gap (its lower quartile, which absorbs letter-spacing) by
-/// 0.15 em, as pdftotext and pdf.js read such text.
+/// Offsets (in `text`) where a word space is missing: consecutive glyphs
+/// with no text between them that are set apart by positioning only, as
+/// pdftotext and pdf.js read such text:
+/// - on one line, a gap wider than the line's letter gap (its lower
+///   quartile, which absorbs letter-spacing) by 0.08 em and by 45% of the
+///   way to the line's typical word gap (tight justified lines);
+/// - where one line ends and the next starts without whitespace, unless
+///   the line ends in a hyphen.
 fn virtual_spaces(glyphs: &[EditorGlyph], text: &str) -> Vec<usize> {
     let chars: Vec<char> = text.chars().collect();
     let visible = |g: &EditorGlyph| !g.invisible && !g.text.trim().is_empty();
     // Consecutive pairs on one line, with their gaps along the baseline.
     let mut pairs: Vec<(usize, f64, f64)> = Vec::new(); // (index of second, gap, size)
-    let mut line_start = 0usize;
     let mut out = Vec::new();
     let flush = |pairs: &mut Vec<(usize, f64, f64)>, out: &mut Vec<usize>| {
         if pairs.is_empty() {
@@ -843,27 +875,37 @@ fn virtual_spaces(glyphs: &[EditorGlyph], text: &str) -> Vec<usize> {
         let mut gaps: Vec<f64> = pairs.iter().map(|p| p.1).collect();
         gaps.sort_by(f64::total_cmp);
         let letter = gaps[gaps.len() / 4].max(0.0);
-        for &(index, gap, size) in pairs.iter() {
-            if gap > letter + 0.15 * size && gap > 0.1 * size {
+        let size = pairs.iter().map(|p| p.2).fold(0.0_f64, f64::max).max(1e-6);
+        let mut words: Vec<f64> = gaps.iter().copied().filter(|g| *g > letter + 0.08 * size).collect();
+        let word = if words.is_empty() {
+            letter + 0.25 * size
+        } else {
+            let mid = words.len() / 2;
+            *words.select_nth_unstable_by(mid, f64::total_cmp).1
+        };
+        let threshold = (letter + 0.45 * (word - letter)).max(letter + 0.08 * size).max(0.06 * size);
+        for &(index, gap, _) in pairs.iter() {
+            if gap > threshold {
                 out.push(glyphs[index].range[0]);
             }
         }
         pairs.clear();
     };
+    let joined = |i: usize| chars.get(i).is_some_and(|c| c.is_whitespace());
     for index in 1..glyphs.len() {
         let (a, b) = (&glyphs[index - 1], &glyphs[index]);
+        let adjacent = visible(a)
+            && visible(b)
+            && a.range[1] == b.range[0]
+            && !(a.range[1] > 0 && (joined(a.range[1] - 1) || joined(b.range[0])));
         if starts_new_line(a, b) {
             flush(&mut pairs, &mut out);
-            line_start = index;
+            if adjacent && !a.text.ends_with(['-', '\u{2010}', '\u{00AD}']) {
+                out.push(b.range[0]);
+            }
             continue;
         }
-        let _ = line_start;
-        if !visible(a) || !visible(b) || a.vertical || b.vertical || a.range[1] != b.range[0] {
-            continue;
-        }
-        // Text between them, or whitespace at the join, already separates them.
-        let joined = |i: usize| chars.get(i).is_some_and(|c| c.is_whitespace());
-        if a.range[1] > 0 && (joined(a.range[1] - 1) || joined(b.range[0])) {
+        if !adjacent || a.vertical || b.vertical {
             continue;
         }
         let Some(direction) = unit(a.baseline[0], a.baseline[1]).or_else(|| unit(b.baseline[0], b.baseline[1])) else {
@@ -965,6 +1007,9 @@ fn without_overprints(text: &str, glyphs: &[EditorGlyph], overprints: &[Overprin
     (kept_text, kept)
 }
 
+/// Text smaller than this (points) is microprint.
+const MICROPRINT_SIZE: f64 = 2.5;
+
 /// Lines top to bottom (in display terms: page user space with y up), lines
 /// whose vertical centres lie within half a line of each other read left to
 /// right.
@@ -976,7 +1021,7 @@ fn reading_order(lines: &[EditorLine], glyphs: &[EditorGlyph]) -> Vec<usize> {
     order.sort_by(|&a, &b| {
         let (la, lb) = (&lines[a], &lines[b]);
         let (ya, yb) = ((la.bbox[1] + la.bbox[3]) / 2.0, (lb.bbox[1] + lb.bbox[3]) / 2.0);
-        let band = 0.5 * size(la).min(size(lb));
+        let band = 0.5 * size(la).max(size(lb));
         if (ya - yb).abs() <= band {
             la.bbox[0].total_cmp(&lb.bbox[0])
         } else {
