@@ -56,8 +56,9 @@ struct Cli {
     #[arg(long = "runtime-config-file", global = true, value_name = "PATH")]
     runtime_config_file: Option<PathBuf>,
     /// Worker threads for page-parallel work (conversions, extraction,
-    /// rendering). Default and 0: every available core. A service running
-    /// several jobs at once passes each job its share of the cores.
+    /// rendering). Default and 0: the available cores, at most 4 and at most
+    /// what the address-space limit (RLIMIT_AS) leaves room for. A service
+    /// running several jobs at once passes each job its share of the cores.
     #[arg(long, global = true, value_name = "N")]
     threads: Option<usize>,
     /// Read the password options (password, user-pw, owner-pw,
@@ -649,7 +650,11 @@ enum Commands {
     /// text blocks, pictures, rules) for scanned and raster pages, as JSON
     PageRegions(PageRegionsArgs),
     /// Document editor: an image (JPEG, PNG, WebP, GIF, BMP, TIFF) as a
-    /// one-page PDF whose page is the image's pixel size (1 px = 1 pt)
+    /// one-page PDF whose page is the image's pixel size (1 px = 1 pt), the
+    /// same bytes the browser makes: `image-document IMAGE -o OUT
+    /// [--mime-type TYPE]`, or without IMAGE one JSON command on stdin
+    /// (`{input_path, output_path, mime_type}`) and one JSON envelope on
+    /// stdout (exit code 2: refused).
     ImageDocument(ImageDocumentArgs),
     /// Interactive editor: page count and sizes of a document (JSON command
     /// `{input_path}` on stdin), read lazily for large files.
@@ -4121,11 +4126,11 @@ struct PageRegionsArgs {
 
 #[derive(Parser)]
 struct ImageDocumentArgs {
-    /// Path to the image
-    image: PathBuf,
+    /// Path to the image (omit it to read a JSON command on stdin)
+    image: Option<PathBuf>,
     /// Output PDF path
     #[arg(short, long)]
-    output: PathBuf,
+    output: Option<PathBuf>,
     /// The image's media type (the file's signature decides when it is known)
     #[arg(long, default_value = "")]
     mime_type: String,
@@ -4565,10 +4570,7 @@ fn run_cli() -> ExitCode {
         }
     };
     let cli = Cli::parse_from(args);
-    if let Err(err) = configure_worker_threads(cli.threads) {
-        eprintln!("wellfriendpdf: internal error: could not start worker threads: {err}");
-        return ExitCode::from(CliExitCode::Internal.code());
-    }
+    configure_worker_threads(cli.threads);
 
     // Keep the panic's message and location (but not the default hook's noisy
     // output) so an internal error can be reported and fixed.
@@ -4607,23 +4609,82 @@ fn run_cli() -> ExitCode {
 /// marked content) as deeply on a worker as on the CLI's own thread.
 const WORKER_STACK_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default worker count when neither `--threads` nor `RAYON_NUM_THREADS`
+/// names one.
+const DEFAULT_MAX_WORKERS: usize = 4;
+
+/// The address-space limit (`RLIMIT_AS`), when one is set.
+#[cfg(unix)]
+fn address_space_limit() -> Option<u64> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit only writes the struct it is given.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } == 0;
+    (read && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+fn address_space_limit() -> Option<u64> {
+    None
+}
+
+/// Workers whose stacks fit in a quarter of `limit` (the rest is left for
+/// the heap, the decoded pages and the allocator's arenas).
+fn workers_for_address_space(limit: Option<u64>) -> usize {
+    match limit {
+        Some(limit) => usize::try_from(limit / 4 / WORKER_STACK_BYTES as u64).unwrap_or(usize::MAX).max(1),
+        None => usize::MAX,
+    }
+}
+
 /// Size the process-wide worker pool every page-parallel stage runs on.
-fn configure_worker_threads(threads: Option<usize>) -> Result<(), rayon::ThreadPoolBuildError> {
-    let workers = threads.filter(|&threads| threads > 0).unwrap_or_else(|| {
+/// Engine children often run under a 1 GiB address-space limit on hosts
+/// with many cores: without `--threads` the pool takes at most 4 workers and
+/// no more than the limit leaves room for, and a pool that cannot start
+/// falls back to one worker (then to rayon's lazily built default) instead
+/// of failing the command.
+fn configure_worker_threads(threads: Option<usize>) {
+    let explicit = threads.filter(|&threads| threads > 0).or_else(|| {
         std::env::var("RAYON_NUM_THREADS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|&threads| threads > 0)
-            .unwrap_or_else(wellfriendpdf_engine::page_parallel::available_threads)
     });
-    tune_allocator_for_workers(workers);
-    let mut builder = rayon::ThreadPoolBuilder::new()
-        .stack_size(WORKER_STACK_BYTES)
-        .thread_name(|index| format!("wellfriendpdf-page-{index}"));
-    if let Some(threads) = threads.filter(|&threads| threads > 0) {
-        builder = builder.num_threads(threads);
+    let workers = explicit.unwrap_or_else(|| {
+        wellfriendpdf_engine::page_parallel::available_threads()
+            .min(DEFAULT_MAX_WORKERS)
+            .min(workers_for_address_space(address_space_limit()))
+            .max(1)
+    });
+    let build = |workers: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .stack_size(WORKER_STACK_BYTES)
+            .thread_name(|index| format!("wellfriendpdf-page-{index}"))
+            .num_threads(workers)
+            .build_global()
+    };
+    if build(workers).is_ok() {
+        tune_allocator_for_workers(workers);
+        return;
     }
-    builder.build_global()
+    if workers > 1 && build(1).is_ok() {
+        tune_allocator_for_workers(1);
+        return;
+    }
+    // Not even one worker could start: work runs on the calling thread
+    // where it can, and the command still runs.
+    tune_allocator_for_workers(1);
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn a_one_gib_address_space_keeps_the_pool_small() {
+        assert_eq!(workers_for_address_space(Some(1 << 30)), 8);
+        assert_eq!(workers_for_address_space(Some(64 << 20)), 1);
+        assert_eq!(workers_for_address_space(None), usize::MAX);
+    }
 }
 
 fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
@@ -4878,7 +4939,14 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
         Commands::InstalledFonts(args) => run_installed_fonts(args),
         Commands::TextLayout(args) => run_text_layout(args),
         Commands::PageRegions(args) => run_page_regions(args),
-        Commands::ImageDocument(args) => run_image_document(args),
+        Commands::ImageDocument(args) => match (args.image, args.output) {
+            (Some(image), Some(output)) => run_image_document(&image, &output, &args.mime_type),
+            (None, None) => {
+                let code = wellfriendpdf_editor::protocol::run_image_document_stdin();
+                std::process::exit(code);
+            }
+            _ => Err(usage_error("image-document takes IMAGE and -o OUT, or a JSON command on stdin").into()),
+        },
         Commands::Detach(args) => run_detach(args),
         Commands::ToHtml(args) => run_to_html(args),
         Commands::VerifySig(args) => run_verify_sig(args, SignatureCliMode::LegacyInspect),
@@ -13689,11 +13757,11 @@ fn run_page_regions(args: PageRegionsArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_image_document(args: ImageDocumentArgs) -> Result<(), Box<dyn Error>> {
-    let bytes = std::fs::read(&args.image)?;
-    let pdf = wellfriendpdf_editor::image_document::image_document(&bytes, &args.mime_type)
+fn run_image_document(image: &std::path::Path, output: &std::path::Path, mime_type: &str) -> Result<(), Box<dyn Error>> {
+    let bytes = std::fs::read(image)?;
+    let pdf = wellfriendpdf_editor::image_document::image_document(&bytes, mime_type)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    std::fs::write(&args.output, pdf)?;
+    std::fs::write(output, pdf)?;
     Ok(())
 }
 
