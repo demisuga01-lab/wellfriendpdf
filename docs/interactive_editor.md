@@ -60,7 +60,12 @@ before every apply (`apply::host_independent`).
   `overlay::parse`, `overlay::layout`): one edit reads its input, its output
   and the page layout several times (the operation, its checks, the undo
   delta, `textLayout` afterwards) and each is built once. Reads share the
-  parsed document; a copy is made only to change it.
+  parsed document; a copy is made only to change it. Annotation and link
+  edits share their input's layouts (annotations are not page text).
+- After `apply` and `applyDelta` the session keeps its render cache and
+  drops only what the delta's objects affect (`render::carry_cache`; a
+  fresh cache when an object of the old document moved in the engine's
+  object order), so the render after an edit reuses fonts and images.
 - `fonts::page_fonts` names each font resource's family, subset/embedding and
   the metric-compatible or same-family library face.
 
