@@ -405,6 +405,11 @@ impl PageTextLayout {
         self.model_chars[start.min(end)..end].iter().collect()
     }
 
+    /// Whether `[start, end)` of [`Self::text`] holds a virtual space.
+    pub fn has_virtual_space_in(&self, [start, end]: [usize; 2]) -> bool {
+        self.units.get(start..end.min(self.units.len())).is_some_and(|units| units.iter().any(|(_, real)| !real))
+    }
+
     /// Whether [`Self::text`] differs from the editing model's text (virtual
     /// spaces, overprinted copies left out).
     pub fn has_virtual_text(&self) -> bool {

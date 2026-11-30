@@ -863,6 +863,31 @@ fn replace_text(
             )
         });
     }
+    // Words after the edit on its line that are spaced by positioning only
+    // would lose their gaps when the line is set again: the rest of the
+    // line is replaced too, with its spaces as real spaces.
+    if start < end {
+        if let Some(line) = before.lines.iter().find(|l| l.range[0] <= start && end <= l.range[1]) {
+            let line_end = line.range[1];
+            if end < line_end && before.has_virtual_space_in([end, line_end]) {
+                let rest = before.text_in([end, line_end]);
+                let widened = replace_text(
+                    input,
+                    page as u32,
+                    start,
+                    line_end,
+                    &before.text_in([start, line_end]),
+                    &format!("{text}{rest}"),
+                    fallback_font,
+                    fonts,
+                    fit,
+                    report,
+                )?;
+                report.caret = Some(start + text.chars().count());
+                return Ok(widened);
+            }
+        }
+    }
     // A smaller size re-sets the whole paragraph (the in-place transaction
     // keeps the source size).
     if fit.size.is_some() {

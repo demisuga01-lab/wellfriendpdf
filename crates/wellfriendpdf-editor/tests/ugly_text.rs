@@ -72,3 +72,16 @@ fn replacing_a_word_keeps_the_spaces_around_it() {
     let layout = PageTextLayout::from_bytes(&after, 1).unwrap();
     assert!(layout.text.contains("languages such as Python are more difficult"), "{}", layout.text.chars().skip(start.saturating_sub(40)).take(120).collect::<String>());
 }
+
+#[test]
+fn a_word_edited_mid_line_keeps_the_spaces_of_the_words_after_it() {
+    let before = PageTextLayout::from_bytes(TRACEMONKEY, 1).unwrap();
+    let at = before.text.find("information is available").expect("the phrase");
+    let start = before.text[..at].chars().count();
+    let end = start + "information".chars().count();
+    let operation = op(json!({ "op": "replaceText", "page": 1, "start": start, "end": end, "expected": "information", "text": "data", "fallbackFont": "liberation-serif-regular" }));
+    let (after, report) = apply_operation(TRACEMONKEY, &operation, &fonts(), false).unwrap();
+    let layout = PageTextLayout::from_bytes(&after, 1).unwrap();
+    assert!(layout.text.contains("data is available, traditional"), "{}", layout.text.chars().skip(start.saturating_sub(20)).take(100).collect::<String>());
+    assert_eq!(report.caret, Some(start + 4));
+}
