@@ -68,6 +68,20 @@ pub struct Region {
     /// The text block a text line belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<u32>,
+    /// What a picture is: `panel` (an area closed by a frame, a comic
+    /// panel or a framed photo), `balloon` (a closed light area holding
+    /// text, a speech balloon or a caption box) or `art` (drawing, photo,
+    /// stamp or signature inside or outside panels).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<PictureRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PictureRole {
+    Panel,
+    Balloon,
+    Art,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +108,7 @@ pub struct PixelRegion {
     pub ink: Option<[u8; 3]>,
     /// Index of the text block (in the returned list) a line belongs to.
     pub parent: Option<usize>,
+    pub role: Option<PictureRole>,
 }
 
 #[derive(Debug, Clone)]
@@ -556,6 +571,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
     }
     let (comps, labels) = components(pixels, channels, &ink.mask, width, height);
     let (line_comps, _) = components(pixels, channels, &lines, width, height);
+    let full: Vec<bool> = ink.mask.iter().zip(&lines).map(|(a, b)| *a != 0 || *b != 0).collect();
 
     // Letter-sized components set the typical text height.
     let min_letter = (3.0 * scale).round().max(2.0) as u32;
@@ -747,7 +763,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
                 bbox = union_box(bbox, [l.x0, l.y0, l.x1, l.y1]);
                 all.extend(l.members.iter().copied());
             }
-            regions.push(PixelRegion { kind: RegionKind::TextBlock, bbox, ink: ink_of(&comps, &all), parent: None });
+            regions.push(PixelRegion { kind: RegionKind::TextBlock, bbox, ink: ink_of(&comps, &all), parent: None, role: None });
             Some(regions.len() - 1)
         } else {
             None
@@ -759,6 +775,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
                 bbox: [l.x0, l.y0, l.x1, l.y1],
                 ink: ink_of(&comps, &l.members),
                 parent,
+                role: None,
             });
         }
     }
@@ -766,17 +783,33 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
     // Rules: the long thin strokes taken out, and thin components.
     for (i, c) in line_comps.iter().enumerate() {
         if c.width().max(c.height()) >= (24.0 * scale) as u32 {
-            regions.push(PixelRegion { kind: RegionKind::Rule, bbox: [c.x0, c.y0, c.x1, c.y1], ink: ink_of(&line_comps, &[i]), parent: None });
+            regions.push(PixelRegion { kind: RegionKind::Rule, bbox: [c.x0, c.y0, c.x1, c.y1], ink: ink_of(&line_comps, &[i]), parent: None, role: None });
         }
     }
     for (i, c) in comps.iter().enumerate() {
         if classes[i] == Class::Rule {
-            regions.push(PixelRegion { kind: RegionKind::Rule, bbox: [c.x0, c.y0, c.x1, c.y1], ink: ink_of(&comps, &[i]), parent: None });
+            regions.push(PixelRegion { kind: RegionKind::Rule, bbox: [c.x0, c.y0, c.x1, c.y1], ink: ink_of(&comps, &[i]), parent: None, role: None });
         }
     }
 
-    // Pictures: big components, merged with what touches them and with the
-    // leftover pieces nearby; isolated leftovers large enough on their own.
+    // Panels and balloons: areas closed by frames and outlines.
+    let line_boxes: Vec<[u32; 4]> = regions.iter().filter(|r| r.kind == RegionKind::TextLine).map(|r| r.bbox).collect();
+    let (panels, balloons) = panels_and_balloons(&full, width, height, &line_boxes, text_height);
+    for (bbox, framed) in &panels {
+        regions.push(PixelRegion { kind: RegionKind::Picture, bbox: *bbox, ink: None, parent: None, role: Some(if *framed { PictureRole::Panel } else { PictureRole::Art }) });
+    }
+    for bbox in &balloons {
+        regions.push(PixelRegion { kind: RegionKind::Picture, bbox: *bbox, ink: None, parent: None, role: Some(PictureRole::Balloon) });
+    }
+    let panel_of = |b: [u32; 4]| -> Option<usize> {
+        let (cx, cy) = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2);
+        panels.iter().position(|(p, _)| p[0] <= cx && cx < p[2] && p[1] <= cy && cy < p[3])
+    };
+    let in_balloon = |b: [u32; 4]| balloons.iter().any(|p| p[0] <= b[0] && b[2] <= p[2] && p[1] <= b[1] && b[3] <= p[3]);
+
+    // Art: big components, merged with what touches them and with the
+    // leftover pieces nearby (within one panel); isolated leftovers large
+    // enough on their own.
     let mut pieces: Vec<[u32; 4]> = Vec::new();
     let mut weight: Vec<u64> = Vec::new();
     let mut seeded: Vec<bool> = Vec::new();
@@ -785,8 +818,12 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
         // The outline of a scanned sheet (its shadowed edge) spans the page
         // with almost no ink inside: it is not a picture.
         let edge = (c.width() as usize * 10 >= width * 8 || c.height() as usize * 10 >= height * 8) && c.fill() < 0.08;
-        if (classes[i] == Class::Big || leftover) && !edge {
-            pieces.push([c.x0, c.y0, c.x1, c.y1]);
+        let piece = [c.x0, c.y0, c.x1, c.y1];
+        // A panel's frame and a balloon's outline are those regions already.
+        let outline = panels.iter().any(|(p, framed)| *framed && gap(*p, piece) == 0 && c.width() * 10 >= (p[2] - p[0]) * 9 && c.height() * 10 >= (p[3] - p[1]) * 9)
+            || balloons.iter().any(|p| c.width() * 10 >= (p[2] - p[0]) * 8 && c.height() * 10 >= (p[3] - p[1]) * 8 && gap(*p, piece) == 0);
+        if (classes[i] == Class::Big || leftover) && !edge && !outline && !in_balloon(piece) {
+            pieces.push(piece);
             weight.push(u64::from(c.pixels));
             seeded.push(classes[i] == Class::Big);
         }
@@ -802,7 +839,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
             if pb[0] > pa[2] + join_gap {
                 break;
             }
-            if gap(pa, pb) <= join_gap {
+            if gap(pa, pb) <= join_gap && panel_of(pa) == panel_of(pb) {
                 unite(&mut piece_root, by_x[a] as u32, b as u32);
             }
         }
@@ -823,7 +860,7 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
         while a < boxes.len() {
             let mut b = a + 1;
             while b < boxes.len() {
-                if gap(boxes[a].0, boxes[b].0) == 0 && overlap([boxes[a].0[0], boxes[a].0[2]], [boxes[b].0[0], boxes[b].0[2]]) > 0 && overlap([boxes[a].0[1], boxes[a].0[3]], [boxes[b].0[1], boxes[b].0[3]]) > 0 {
+                if panel_of(boxes[a].0) == panel_of(boxes[b].0) && gap(boxes[a].0, boxes[b].0) == 0 && overlap([boxes[a].0[0], boxes[a].0[2]], [boxes[b].0[0], boxes[b].0[2]]) > 0 && overlap([boxes[a].0[1], boxes[a].0[3]], [boxes[b].0[1], boxes[b].0[3]]) > 0 {
                     let other = boxes.swap_remove(b);
                     boxes[a].0 = union_box(boxes[a].0, other.0);
                     boxes[a].1 += other.1;
@@ -872,12 +909,172 @@ pub fn segment(pixels: &[u8], channels: usize, width: usize, height: usize, dpi:
             } else {
                 w >= min_side && h >= min_side
             };
-            if substantial && w >= min_letter && h >= min_letter {
-                regions.push(PixelRegion { kind: RegionKind::Picture, bbox: part_box, ink: None, parent: None });
+            let duplicate = panels.iter().any(|(p, _)| {
+                let shared = u64::from(overlap([p[0], p[2]], [part_box[0], part_box[2]])) * u64::from(overlap([p[1], p[3]], [part_box[1], part_box[3]]));
+                let area = |b: [u32; 4]| u64::from(b[2] - b[0]) * u64::from(b[3] - b[1]);
+                shared * 10 >= area(*p).max(area(part_box)) * 9
+            });
+            if substantial && w >= min_letter && h >= min_letter && !duplicate {
+                regions.push(PixelRegion { kind: RegionKind::Picture, bbox: part_box, ink: None, parent: None, role: Some(PictureRole::Art) });
             }
         }
     }
     Segmentation { background: ink.paper, regions }
+}
+
+/// Areas closed off from the page margins by ink (comic panels, framed
+/// pictures), and closed light areas inside them that hold text (speech
+/// balloons, caption boxes); a text block in a panel whose balloon is open
+/// gets its padded box as the balloon. Works on 2 px cells: the paper
+/// reachable from the page border is the gutter; what it cannot reach is
+/// inside a frame.
+fn panels_and_balloons(full: &[bool], width: usize, height: usize, lines: &[[u32; 4]], text_height: u32) -> (Vec<([u32; 4], bool)>, Vec<[u32; 4]>) {
+    const C: usize = 2;
+    let (gw, gh) = (width.div_ceil(C), height.div_ceil(C));
+    let mut ink = vec![false; gw * gh];
+    for y in 0..height {
+        for x in 0..width {
+            if full[y * width + x] {
+                ink[(y / C) * gw + x / C] = true;
+            }
+        }
+    }
+    // 0 = not reached, 1 = gutter (paper reached from the border).
+    let mut reached = vec![false; gw * gh];
+    let mut stack: Vec<usize> = Vec::new();
+    for x in 0..gw {
+        stack.push(x);
+        stack.push((gh - 1) * gw + x);
+    }
+    for y in 0..gh {
+        stack.push(y * gw);
+        stack.push(y * gw + gw - 1);
+    }
+    while let Some(c) = stack.pop() {
+        if reached[c] || ink[c] {
+            continue;
+        }
+        reached[c] = true;
+        let (x, y) = (c % gw, c / gw);
+        if x > 0 { stack.push(c - 1); }
+        if x + 1 < gw { stack.push(c + 1); }
+        if y > 0 { stack.push(c - gw); }
+        if y + 1 < gh { stack.push(c + gw); }
+    }
+    // Components of what the gutter does not reach.
+    let mut label = vec![u32::MAX; gw * gh];
+    let mut areas: Vec<([usize; 4], usize, usize)> = Vec::new(); // box, cells, paper cells
+    for start in 0..gw * gh {
+        if reached[start] || label[start] != u32::MAX {
+            continue;
+        }
+        let id = areas.len() as u32;
+        let mut b = [usize::MAX, usize::MAX, 0, 0];
+        let (mut cells, mut paper) = (0, 0);
+        stack.push(start);
+        label[start] = id;
+        while let Some(c) = stack.pop() {
+            let (x, y) = (c % gw, c / gw);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+            cells += 1;
+            paper += usize::from(!ink[c]);
+            let mut visit = |n: usize| {
+                if !reached[n] && label[n] == u32::MAX {
+                    label[n] = id;
+                    stack.push(n);
+                }
+            };
+            if x > 0 { visit(c - 1); }
+            if x + 1 < gw { visit(c + 1); }
+            if y > 0 { visit(c - gw); }
+            if y + 1 < gh { visit(c + gw); }
+        }
+        areas.push((b, cells, paper));
+    }
+    let to_px = |b: [usize; 4]| [(b[0] * C) as u32, (b[1] * C) as u32, ((b[2] * C).min(width)) as u32, ((b[3] * C).min(height)) as u32];
+    let min_side = (text_height as usize * 6).max(24) / C;
+    let page_cells = gw * gh;
+    let mut panels = Vec::new();
+    let mut panel_ids = Vec::new();
+    for (id, (b, cells, paper)) in areas.iter().enumerate() {
+        let (w, h) = (b[2] - b[0], b[3] - b[1]);
+        // Big enough, and not the whole sheet (a page without gutters).
+        if w >= min_side && h >= min_side && *cells * 100 >= page_cells && *cells * 10 <= page_cells * 9 {
+            // A frame encloses paper; a solid photo or drawing is art.
+            let framed = *paper * 4 >= *cells;
+            panels.push((to_px(*b), framed));
+            panel_ids.push(id as u32);
+        }
+    }
+    // Balloons: paper inside a panel closed off from the panel's own
+    // background, holding a text line.
+    let mut balloons: Vec<[u32; 4]> = Vec::new();
+    let mut seen = vec![false; gw * gh];
+    for line in lines {
+        let (cx, cy) = (((line[0] + line[2]) / 2) as usize / C, ((line[1] + line[3]) / 2) as usize / C);
+        if cx >= gw || cy >= gh {
+            continue;
+        }
+        let Some(panel) = panel_ids.iter().position(|id| *id == label[cy * gw + cx]) else { continue };
+        if balloons.iter().any(|b| (b[0] as usize) <= cx * C && cx * C < b[2] as usize && (b[1] as usize) <= cy * C && cy * C < b[3] as usize) {
+            continue;
+        }
+        let panel_box = panels[panel].0;
+        // Paper cells around the line, flooded inside the panel.
+        let seed = (line[1] as usize / C..(line[3] as usize).div_ceil(C).min(gh))
+            .flat_map(|y| (line[0] as usize / C..(line[2] as usize).div_ceil(C).min(gw)).map(move |x| y * gw + x))
+            .find(|&c| !ink[c] && !seen[c]);
+        let Some(seed) = seed else { continue };
+        let mut b = [usize::MAX, usize::MAX, 0, 0];
+        let mut cells = 0usize;
+        let mut leaked = false;
+        let limit = ((panel_box[2] - panel_box[0]) as usize / C) * ((panel_box[3] - panel_box[1]) as usize / C) / 2;
+        let mut flooded = Vec::new();
+        stack.push(seed);
+        while let Some(c) = stack.pop() {
+            if seen[c] || ink[c] || reached[c] {
+                if reached[c] {
+                    leaked = true;
+                }
+                continue;
+            }
+            seen[c] = true;
+            flooded.push(c);
+            let (x, y) = (c % gw, c / gw);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+            cells += 1;
+            if cells > limit {
+                leaked = true;
+                break;
+            }
+            if x > 0 { stack.push(c - 1); }
+            if x + 1 < gw { stack.push(c + 1); }
+            if y > 0 { stack.push(c - gw); }
+            if y + 1 < gh { stack.push(c + gw); }
+        }
+        stack.clear();
+        let pad = (text_height / 2).max(2);
+        if !leaked && b[0] != usize::MAX {
+            // The outline around the light area belongs to the balloon.
+            let px = to_px(b);
+            balloons.push([px[0].saturating_sub(3), px[1].saturating_sub(3), (px[2] + 3).min(width as u32), (px[3] + 3).min(height as u32)]);
+        } else {
+            // An open balloon: the text with a margin.
+            for c in flooded {
+                seen[c] = false;
+            }
+            let block: Vec<&[u32; 4]> = lines
+                .iter()
+                .filter(|l| (l[0] + l[2]) / 2 >= panel_box[0] && (l[0] + l[2]) / 2 < panel_box[2] && gap(**l, *line) <= text_height * 2)
+                .collect();
+            let mut bb = *line;
+            for l in block {
+                bb = union_box(bb, *l);
+            }
+            balloons.push([bb[0].saturating_sub(pad), bb[1].saturating_sub(pad), (bb[2] + pad).min(width as u32), (bb[3] + pad).min(height as u32)]);
+        }
+    }
+    (panels, balloons)
 }
 
 /// Recursive XY-cut of the occupied cells inside `[x0, y0, x1, y1)`: the
@@ -1040,6 +1237,7 @@ pub fn page_regions(engine: &ContentEngine, cache: &mut RenderDocumentCache, pag
             ink: region.ink.map(paint),
             image,
             parent: region.parent.map(|p| p as u32 + 1),
+            role: region.role,
         });
     }
     Ok(PageRegions { page: page as u32, scanned, background: paint(segmentation.background), regions, dpi })

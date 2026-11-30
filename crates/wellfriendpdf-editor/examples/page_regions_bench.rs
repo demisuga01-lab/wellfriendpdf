@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use wellfriendpdf_editor::regions::{page_regions, RegionKind};
+use wellfriendpdf_editor::regions::{page_regions, PictureRole, RegionKind};
 use wellfriendpdf_engine::{ContentEngine, RenderDocumentCache};
 
 fn main() {
@@ -46,13 +46,17 @@ fn main() {
             let cached = again.elapsed().as_secs_f64() * 1000.0;
             times.push(ms);
             let n = |k| regions.regions.iter().filter(|r| r.kind == k).count();
+            let role = |k| regions.regions.iter().filter(|r| r.role == Some(k)).count();
             println!(
-                "{} p{page}: {ms:.1} ms (again {cached:.1} ms) scanned={} lines={} blocks={} pictures={} rules={}",
+                "{} p{page}: {ms:.1} ms (again {cached:.1} ms) scanned={} lines={} blocks={} pictures={} (panels={} balloons={} art={}) rules={}",
                 file.file_name().unwrap().to_string_lossy(),
                 regions.scanned,
                 n(RegionKind::TextLine),
                 n(RegionKind::TextBlock),
                 n(RegionKind::Picture),
+                role(PictureRole::Panel),
+                role(PictureRole::Balloon),
+                role(PictureRole::Art),
                 n(RegionKind::Rule)
             );
             if let Some(dir) = &png {
@@ -62,11 +66,13 @@ fn main() {
                 let mut rgb: Vec<u8> = raw.pixels.chunks_exact(c).flat_map(|p| if c >= 3 { [p[0], p[1], p[2]] } else { [p[0]; 3] }).collect();
                 let m = engine.page_viewport(page, regions.dpi).unwrap().to_transform().to_array();
                 for region in &regions.regions {
-                    let colour = match region.kind {
-                        RegionKind::TextLine => [0, 90, 255],
-                        RegionKind::TextBlock => [0, 170, 60],
-                        RegionKind::Picture => [230, 0, 0],
-                        RegionKind::Rule => [255, 140, 0],
+                    let colour = match (region.kind, region.role) {
+                        (RegionKind::TextLine, _) => [0, 90, 255],
+                        (RegionKind::TextBlock, _) => [0, 170, 60],
+                        (RegionKind::Picture, Some(PictureRole::Panel)) => [230, 0, 0],
+                        (RegionKind::Picture, Some(PictureRole::Balloon)) => [200, 0, 200],
+                        (RegionKind::Picture, _) => [120, 60, 0],
+                        (RegionKind::Rule, _) => [255, 140, 0],
                     };
                     let r = &region.rect;
                     let corners = [(r.x, r.y), (r.x + r.width, r.y + r.height)];

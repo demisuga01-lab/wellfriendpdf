@@ -371,3 +371,57 @@ fn a_jpeg_keeps_its_data_and_its_exif_orientation() {
     }
     assert_eq!(off, 0, "rotated pixel for pixel");
 }
+
+#[test]
+fn a_png_with_alpha_renders_back_with_its_alpha_on_a_transparent_page() {
+    let (w, h) = (64, 40);
+    let rgba = sample_rgba(w, h, true);
+    let pdf = image_document(&png_bytes(w, h, &rgba, png::ColorType::Rgba), "image/png").unwrap();
+    let engine = ContentEngine::open_bytes(pdf).unwrap();
+    let mut contract = engine
+        .default_render_contract_for_page_box(1, 72, wellfriendpdf_engine::RenderMode::Compat, wellfriendpdf_engine::PageBox::Crop)
+        .unwrap();
+    contract.background.a = 0;
+    let raw = engine
+        .render_page_with_contract_and_cache(&contract, &wellfriendpdf_engine::CancelToken::none(), &mut RenderDocumentCache::new())
+        .unwrap()
+        .to_raw_image_rgba();
+    assert_eq!((raw.width, raw.height, raw.channels), (w, h, 4));
+    let mut colour_off = 0;
+    for (got, want) in raw.pixels.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        assert_eq!(got[3], want[3], "alpha is kept exactly");
+        // Straight colour comes back exactly where the pixel is opaque, and
+        // within the rounding of premultiplied storage elsewhere.
+        let tolerance = if want[3] == 255 { 0 } else { (255 / u32::from(want[3].max(1))) as u8 + 1 };
+        if want[3] > 0 && got[..3].iter().zip(&want[..3]).any(|(a, b)| a.abs_diff(*b) > tolerance) {
+            colour_off += 1;
+        }
+    }
+    assert_eq!(colour_off, 0);
+}
+
+#[test]
+fn converting_ocr_lines_removes_the_invisible_text_under_them() {
+    let mut document = Document::load_mem(&scan_pdf("flate")).unwrap();
+    let page = *document.get_pages().get(&1).unwrap();
+    let font = document.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let layer = document.add_object(Stream::new(dictionary! {}, b"BT 3 Tr /F9 12 Tf 1 0 0 1 60 700 Tm (Hello world) Tj 1 0 0 1 60 600 Tm (Second line) Tj ET".to_vec()));
+    {
+        let page = document.get_object_mut(page).unwrap().as_dict_mut().unwrap();
+        let contents = page.get(b"Contents").unwrap().clone();
+        page.set("Contents", Object::Array(vec![contents, Object::Reference(layer)]));
+        let resources = page.get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+        resources.set("Font", dictionary! { "F9" => Object::Reference(font) });
+    }
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    let mut fonts = MemoryFonts::new();
+    fonts.insert("liberation-serif-regular", include_bytes!("../../engine/fonts/LiberationSerif-Regular.ttf").to_vec());
+    let operation = op(json!({ "op": "convertOcrText", "page": 1, "lines": [{ "text": "Hello world", "rect": { "x": 58.0, "y": 697.0, "width": 70.0, "height": 13.0 } }] }));
+    let (out, report) = apply_operation(&bytes, &operation, &fonts, false).unwrap();
+    let layout = wellfriendpdf_engine::PageTextLayout::from_bytes(&out, 1).unwrap();
+    assert_eq!(layout.text.matches("Hello world").count(), 1, "{}", layout.text);
+    assert!(layout.glyphs.iter().filter(|g| g.text == "H").all(|g| !g.invisible), "the converted line is visible text only");
+    assert_eq!(layout.text.matches("Second line").count(), 1, "the other OCR line stays");
+    assert!(report.notes.iter().any(|n| n.contains("invisible text")), "{:?}", report.notes);
+}
