@@ -17,6 +17,10 @@ preview is the saved result; applying a list twice yields identical bytes.
 | `addText`, `addImage`, `addShape`, `addLine`, `addWhiteout` | Authored with `PdfBuilder` on a page the size of the target MediaBox, then merged into the page content with renamed resources (`overlay::merge`), so added text is ordinary page text. |
 | `addLink` | A `/Link` annotation (`overlay::add_link`). |
 | `redact` | `PdfEditor::redact` (full rewrite). The save is refused if any glyph remains under the area. |
+| `addAnnotation` | `annotations.rs`: highlight, underline, strike-out, note, ink, `highlightInk` (a freehand highlighter: Ink with round caps and joins in Multiply, 0.4 opacity, 14 pt, yellow by default) and stamp, each with a normal appearance. Optional `opacity`, `lineWidth` and `blend`. The report names the new annotation (`annotation: {number, generation}`). |
+| `editAnnotation` | `annotations.rs`: `move`, `resize`, `style`, `contents`, `delete` and `erase` on any annotation of the page. Highlight, underline, strike-out and ink (of any producer) and the editor's notes and stamps get a regenerated appearance; other annotations keep theirs (a resize fits it to the new `/Rect`). `erase` splits ink strokes where the painted stroke lies within `radius` of the eraser path and cuts the covered span out of text markup quads; an annotation with nothing left is deleted with its appearance and pop-up. A signed signature field is refused without `allowSignatureInvalidation`. |
+| `batch` | `batch.rs`: operations applied in order as one (one report with `reports`, one delta). Object selectors and text ranges inside name the page before the batch: object listings are aligned after each operation (unchanged operators keep their identity; an edited object is the new object in its place) and text ranges are mapped through each change to the page text. |
+| `restyleTextRange` | `text_range.rs`: colour, underline, size, font, bold or italic of `[start, end)` only. The range's glyphs are found in the show operators by position and text and each run is rewritten in its own text object; the pen returns to where the run ended, so everything else stays in place (a wider run with text after it on the line is condensed to its width). Replaced operators are spliced into the stream's bytes (`content_bytes.rs`), so no other operator is re-encoded. |
 
 Fonts come only from the caller's library (`FontSource`: `MemoryFonts` in the
 browser, `DirectoryFonts` on the server); host-installed fonts are disabled
@@ -27,7 +31,11 @@ before every apply (`apply::host_independent`).
 - `PdfEditorSession` (wasm): `pageSizes`, `pageInfo` (user space to 72-dpi
   pixels), `renderPage` (RGBA), `textLayout` (glyph quads, lines, paragraphs,
   page fonts with their library matches), `pageObjects` (image placements,
-  vector paths), `apply`, `setBytes`, `bytes`.
+  vector paths), `pageAnnotations` (every annotation but pop-ups: reference,
+  kind, rectangle, colour, opacity, blend, line width, quads, ink, text,
+  editor origin and the lock of a signed signature field), `apply`,
+  `setBytes`, `bytes`. The CLI's `pdf-editor-annotations` reads
+  `{input_path, page}` and prints the same JSON.
 - `fonts::page_fonts` names each font resource's family, subset/embedding and
   the metric-compatible or same-family library face.
 

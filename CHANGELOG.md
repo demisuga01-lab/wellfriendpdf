@@ -5,6 +5,17 @@ stability policy in `docs/stability.md`.
 
 ## Unreleased
 
+- Editor: `pageAnnotations` lists a page's annotations (also the CLI's
+  `pdf-editor-annotations`); `addAnnotation` takes `opacity`, `lineWidth`,
+  `blend` and the freehand highlighter kind `highlightInk`;
+  `editAnnotation` moves, resizes, restyles, re-words, deletes and partly
+  erases any annotation (signed signature fields stay locked); `batch`
+  applies several operations as one, with selectors read against the page
+  before the batch; `restyleTextRange` styles only the characters of a
+  range and leaves everything else in place.
+- Cross-reference data is read up to the 1,000,000-object intake policy:
+  valid files with more than 200,000 objects open again.
+
 - Native CMYK and separation renders no longer fall back to RGB for
   non-separable blend modes, transfer functions or colour-font glyphs.
   Hue, Saturation, Color and Luminosity blend on the complements of C, M

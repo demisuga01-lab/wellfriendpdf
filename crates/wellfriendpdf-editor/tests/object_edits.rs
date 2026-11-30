@@ -342,6 +342,11 @@ fn every_operation() -> Vec<(&'static str, Vec<u8>, EditorOperation)> {
         .unwrap();
     let line = json!([{ "text": "Revenue grew", "rect": { "x": 72.0, "y": 697.0, "width": 80.0, "height": 12.0 } }]);
     let r = |page: &Vec<u8>| page.clone();
+    let stroke = op(json!({ "op": "addAnnotation", "page": 1, "kind": "highlightInk", "rect": { "x": 100.0, "y": 290.0, "width": 200.0, "height": 20.0 }, "ink": [[[100.0, 300.0], [300.0, 300.0]]] }));
+    let (annotated, added) = apply_operation(&report, &stroke, &library(), true).unwrap();
+    let stroke_ref = added.annotation.clone().unwrap();
+    let (grew0, grew1, grew) = text_range(&report, "grew");
+    let (word0, word1, word) = text_range(&report, "every");
     vec![
         ("replaceText", r(&report), op(json!({ "op": "replaceText", "page": 1, "start": start, "end": end, "expected": expected, "text": "market" }))),
         ("transformImage", r(&report), op(json!({ "op": "transformImage", "selector": image, "matrix": { "a": 60.0, "b": 0.0, "c": 0.0, "d": 45.0, "e": 320.0, "f": 300.0 } }))),
@@ -370,6 +375,13 @@ fn every_operation() -> Vec<(&'static str, Vec<u8>, EditorOperation)> {
         ("setFormField", FORM.to_vec(), op(json!({ "op": "setFormField", "name": field.name, "value": "Asha Rao" }))),
         ("addTextLayer", r(&report), op(json!({ "op": "addTextLayer", "page": 1, "lines": line }))),
         ("convertOcrText", r(&report), op(json!({ "op": "convertOcrText", "page": 1, "lines": line }))),
+        ("editAnnotation", annotated.clone(), op(json!({ "op": "editAnnotation", "page": 1, "annotation": stroke_ref, "edit": { "kind": "erase", "path": [[200.0, 280.0], [200.0, 320.0]], "radius": 5.0 } }))),
+        ("batch", annotated.clone(), op(json!({ "op": "batch", "operations": [
+            { "op": "replaceText", "page": 1, "start": grew0, "end": grew1, "expected": grew, "text": "rose" },
+            { "op": "editAnnotation", "page": 1, "annotation": stroke_ref, "edit": { "kind": "move", "dx": 0.0, "dy": 20.0 } },
+            { "op": "addShape", "page": 1, "shape": "rectangle", "rect": { "x": 400.0, "y": 200.0, "width": 80.0, "height": 40.0 }, "fill": { "r": 1, "g": 0, "b": 0 } },
+        ] }))),
+        ("restyleTextRange", r(&report), op(json!({ "op": "restyleTextRange", "page": 1, "start": word0, "end": word1, "expected": word, "color": { "r": 0.8, "g": 0.0, "b": 0.0 }, "underline": true }))),
     ]
 }
 
@@ -390,7 +402,7 @@ fn every_operation_kind_has_an_exact_object_level_inverse() {
         "replaceText", "transformImage", "deleteImage", "replaceImage", "editVector", "editObject", "addText", "addImage",
         "addShape", "addLine", "addWhiteout", "addLink", "redact", "restyleText", "cropImage", "setImageOpacity", "rotatePage",
         "deletePage", "movePage", "insertBlankPage", "insertPages", "addAnnotation", "setFormField", "addTextLayer", "convertOcrText",
-        "editObjectText", "replaceObjectWithText",
+        "editObjectText", "replaceObjectWithText", "editAnnotation", "batch", "restyleTextRange",
     ]
     .to_vec();
     expected.sort_unstable();

@@ -1775,7 +1775,7 @@ fn encode(operations: &[Operation]) -> Result<Vec<u8>, EditorError> {
 }
 
 /// A fresh content stream body (Flate) keeping the other dictionary entries.
-fn set_stream_content(stream: &mut Stream, operations: &[Operation]) -> Result<(), EditorError> {
+pub(crate) fn set_stream_content(stream: &mut Stream, operations: &[Operation]) -> Result<(), EditorError> {
     let content = encode(operations)?;
     stream.dict.remove(b"Filter");
     stream.dict.remove(b"DecodeParms");
@@ -1785,7 +1785,7 @@ fn set_stream_content(stream: &mut Stream, operations: &[Operation]) -> Result<(
 }
 
 /// The resources dictionary a container uses, made the container's own.
-fn own_resources(document: &mut Document, container: ObjectId, is_page: bool) -> Result<Dictionary, EditorError> {
+pub(crate) fn own_resources(document: &mut Document, container: ObjectId, is_page: bool) -> Result<Dictionary, EditorError> {
     let resources = if is_page {
         page_resources(document, container).unwrap_or_default()
     } else {
@@ -1798,7 +1798,7 @@ fn own_resources(document: &mut Document, container: ObjectId, is_page: bool) ->
     Ok(resources)
 }
 
-fn set_resources(document: &mut Document, container: ObjectId, resources: Dictionary) -> Result<(), EditorError> {
+pub(crate) fn set_resources(document: &mut Document, container: ObjectId, resources: Dictionary) -> Result<(), EditorError> {
     match document.get_object_mut(container).map_err(write_failed)? {
         Object::Dictionary(dict) => dict.set("Resources", Object::Dictionary(resources)),
         Object::Stream(stream) => stream.dict.set("Resources", Object::Dictionary(resources)),
@@ -2045,12 +2045,12 @@ fn colour_ops(fill: Option<&Rgb>, stroke: Option<&Rgb>) -> Result<Vec<Operation>
 }
 
 /// A fresh resource name of `category` in `resources`.
-fn fresh_name(document: &Document, resources: &Dictionary, category: &[u8], stem: &str) -> String {
+pub(crate) fn fresh_name(document: &Document, resources: &Dictionary, category: &[u8], stem: &str) -> String {
     let existing = resources.get(category).ok().and_then(|o| resolve_dict(document, o)).cloned().unwrap_or_default();
     (1..).map(|n| format!("{stem}{n}")).find(|candidate| !existing.has(candidate.as_bytes())).expect("an unused name")
 }
 
-fn add_resource(resources: &mut Dictionary, document: &Document, category: &[u8], name: &str, target: ObjectId) {
+pub(crate) fn add_resource(resources: &mut Dictionary, document: &Document, category: &[u8], name: &str, target: ObjectId) {
     let mut entries = resources.get(category).ok().and_then(|o| resolve_dict(document, o)).cloned().unwrap_or_default();
     entries.set(name.as_bytes(), Object::Reference(target));
     resources.set(category, Object::Dictionary(entries));
