@@ -402,9 +402,12 @@ pub fn preserve(input: &[u8], output: Vec<u8>) -> Vec<u8> {
 /// rewrite): an operator whose numbers are within `tolerance` of the
 /// original's keeps the original (more precise) bytes.
 pub fn preserve_within(input: &[u8], output: Vec<u8>, tolerance: f64) -> Vec<u8> {
-    let (Ok(before), Ok(mut after)) = (lopdf::Document::load_mem(input), lopdf::Document::load_mem(&output)) else {
+    // Read through the shared parsed documents; the output is copied only
+    // when a stream gets its bytes back.
+    let (Ok(before), Ok(after_shared)) = (crate::overlay::shared(input), crate::overlay::shared(&output)) else {
         return output;
     };
+    let after: &lopdf::Document = &after_shared;
     if before.is_encrypted() || after.is_encrypted() {
         return output;
     }
@@ -457,7 +460,12 @@ pub fn preserve_within(input: &[u8], output: Vec<u8>, tolerance: f64) -> Vec<u8>
     }
     pairs.sort_unstable();
     pairs.dedup();
-    let mut changed = false;
+    // (output stream, its original filters and bytes back | spliced bytes)
+    enum Kept {
+        Original(Option<lopdf::Object>, Option<lopdf::Object>, Vec<u8>),
+        Spliced(Vec<u8>),
+    }
+    let mut kept: Vec<(lopdf::ObjectId, Kept)> = Vec::new();
     for (old_id, new_id) in pairs {
         let (Ok(old), Ok(new)) = (before.get_object(old_id).and_then(lopdf::Object::as_stream), after.get_object(new_id).and_then(lopdf::Object::as_stream)) else {
             continue;
@@ -485,27 +493,40 @@ pub fn preserve_within(input: &[u8], output: Vec<u8>, tolerance: f64) -> Vec<u8>
         if !unchanged && bytes == new_plain {
             continue;
         }
-        let (old_filter, old_parms, old_content) = (old.dict.get(b"Filter").ok().cloned(), old.dict.get(b"DecodeParms").ok().cloned(), old.content.clone());
+        kept.push((
+            new_id,
+            if unchanged {
+                Kept::Original(old.dict.get(b"Filter").ok().cloned(), old.dict.get(b"DecodeParms").ok().cloned(), old.content.clone())
+            } else {
+                Kept::Spliced(bytes)
+            },
+        ));
+    }
+    if kept.is_empty() {
+        return output;
+    }
+    let mut after = after.clone();
+    drop(after_shared);
+    for (new_id, how) in kept {
         let Ok(stream) = after.get_object_mut(new_id).and_then(lopdf::Object::as_stream_mut) else { continue };
         stream.dict.remove(b"Filter");
         stream.dict.remove(b"DecodeParms");
-        if unchanged {
+        match how {
             // The stream as it was, filters and all.
-            if let Some(filter) = old_filter {
-                stream.dict.set("Filter", filter);
+            Kept::Original(filter, parms, content) => {
+                if let Some(filter) = filter {
+                    stream.dict.set("Filter", filter);
+                }
+                if let Some(parms) = parms {
+                    stream.dict.set("DecodeParms", parms);
+                }
+                stream.set_content(content);
             }
-            if let Some(parms) = old_parms {
-                stream.dict.set("DecodeParms", parms);
+            Kept::Spliced(bytes) => {
+                stream.set_plain_content(bytes);
+                let _ = stream.compress();
             }
-            stream.set_content(old_content);
-        } else {
-            stream.set_plain_content(bytes);
-            let _ = stream.compress();
         }
-        changed = true;
-    }
-    if !changed {
-        return output;
     }
     let mut out = Vec::with_capacity(output.len());
     match after.save_to(&mut out) {

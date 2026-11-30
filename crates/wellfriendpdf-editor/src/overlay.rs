@@ -27,8 +27,129 @@ fn number(object: &Object) -> Option<f64> {
     }
 }
 
+/// Parsed documents of recent inputs, by content. One edit reads the same
+/// bytes several times (the operation, the byte-preserving pass, the undo
+/// delta, the next edit's input); each is parsed once and cloned after.
+mod parsed {
+    use std::cell::RefCell;
+    use std::hash::{Hash, Hasher};
+    use std::rc::Rc;
+
+    use lopdf::Document;
+
+    /// Inputs larger than this are parsed every time (memory over speed).
+    const MAX_ENTRY_BYTES: usize = 48 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 4;
+
+    type Key = (usize, u64, u64);
+
+    thread_local! {
+        static CACHE: RefCell<Vec<(Key, Rc<Document>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Length and two independent 64-bit digests of the bytes.
+    fn key(bytes: &[u8]) -> Key {
+        let mut first = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut first);
+        let mut second = std::collections::hash_map::DefaultHasher::new();
+        0x5746_5f44_4f43_u64.hash(&mut second);
+        bytes.len().hash(&mut second);
+        bytes.hash(&mut second);
+        (bytes.len(), first.finish(), second.finish())
+    }
+
+    /// `bytes` parsed, shared for reading: the cached document when these
+    /// bytes were parsed recently.
+    pub(crate) fn shared(bytes: &[u8]) -> Result<Rc<Document>, lopdf::Error> {
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return Document::load_mem(bytes).map(Rc::new);
+        }
+        let key = key(bytes);
+        let hit = CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let position = cache.iter().position(|(k, _)| *k == key)?;
+            let entry = cache.remove(position);
+            let document = Rc::clone(&entry.1);
+            cache.push(entry);
+            Some(document)
+        });
+        if let Some(document) = hit {
+            return Ok(document);
+        }
+        let document = Rc::new(Document::load_mem(bytes)?);
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.push((key, Rc::clone(&document)));
+            while cache.len() > MAX_ENTRIES || cache.iter().map(|((len, _, _), _)| *len).sum::<usize>() > MAX_TOTAL_BYTES {
+                cache.remove(0);
+            }
+        });
+        Ok(document)
+    }
+
+    /// `bytes` parsed, as a document of the caller's own.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Document, lopdf::Error> {
+        shared(bytes).map(|document| Rc::unwrap_or_clone(document))
+    }
+}
+
+pub(crate) use parsed::{parse, shared};
+
+/// Text layouts of recent inputs' pages, by content: a text edit reads the
+/// page's layout before and after it several times (the edit, its checks,
+/// the next edit).
+mod layouts {
+    use std::cell::RefCell;
+    use std::hash::{Hash, Hasher};
+
+    use wellfriendpdf_engine::PageTextLayout;
+
+    const MAX_ENTRIES: usize = 8;
+    const MAX_INPUT_BYTES: usize = 48 * 1024 * 1024;
+
+    type Key = (usize, u64, u64, usize);
+
+    thread_local! {
+        static CACHE: RefCell<Vec<(Key, PageTextLayout)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn key(bytes: &[u8], page: usize) -> Key {
+        let mut first = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut first);
+        let mut second = std::collections::hash_map::DefaultHasher::new();
+        0x5746_4c41_594f_u64.hash(&mut second);
+        bytes.len().hash(&mut second);
+        bytes.hash(&mut second);
+        (bytes.len(), first.finish(), second.finish(), page)
+    }
+
+    /// [`PageTextLayout::from_bytes`], built once per input and page.
+    pub fn layout(bytes: &[u8], page: usize) -> wellfriendpdf_engine::Result<PageTextLayout> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return PageTextLayout::from_bytes(bytes, page);
+        }
+        let key = key(bytes, page);
+        let hit = CACHE.with(|cache| cache.borrow().iter().find(|(k, _)| *k == key).map(|(_, l)| l.clone()));
+        if let Some(layout) = hit {
+            return Ok(layout);
+        }
+        let layout = PageTextLayout::from_bytes(bytes, page)?;
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.push((key, layout.clone()));
+            if cache.len() > MAX_ENTRIES {
+                cache.remove(0);
+            }
+        });
+        Ok(layout)
+    }
+}
+
+pub use layouts::layout;
+
 pub fn load(bytes: &[u8]) -> Result<Document, EditorError> {
-    let document = Document::load_mem(bytes).map_err(|error| {
+    let document = parse(bytes).map_err(|error| {
         EditorError::new(
             "EDITOR_PDF_INVALID",
             format!("the PDF could not be parsed: {error}"),

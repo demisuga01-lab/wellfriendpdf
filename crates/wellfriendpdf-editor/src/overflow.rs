@@ -301,7 +301,7 @@ pub(crate) fn fit_words<T>(
             Err(error) if error.code == OVERFLOW => return Ok(None),
             other => other?,
         };
-        let after = PageTextLayout::from_bytes(bytes(&drawn), page)?;
+        let after = crate::overlay::layout(bytes(&drawn), page)?;
         let edited = flow::edited_glyphs(before, &after);
         let bottom = flow::edited_box(&after, &edited).map_or(f64::INFINITY, |b| b[1]);
         Ok((bottom >= lowest - 0.25).then_some(drawn))
@@ -337,9 +337,9 @@ pub(crate) fn add_text(
 ) -> Result<Vec<u8>, EditorError> {
     let item = TextBox { size: fit.size.unwrap_or(item.size), ..*item };
     let page = item.page as usize;
-    let before = PageTextLayout::from_bytes(input, page)?;
+    let before = crate::overlay::layout(input, page)?;
     let out = crate::apply::add_text(input, &item, fonts, report)?;
-    let after = PageTextLayout::from_bytes(&out, page)?;
+    let after = crate::overlay::layout(&out, page)?;
     let edited = flow::edited_glyphs(&before, &after);
     let Some(drawn) = flow::edited_box(&after, &edited) else {
         return Ok(out);
@@ -425,7 +425,7 @@ pub(crate) fn continue_on_next_page(
     }
     require_next_page(bytes, item.page - 1)?;
     let page = item.page as usize;
-    let before = PageTextLayout::from_bytes(bytes, page)?;
+    let before = crate::overlay::layout(bytes, page)?;
     let (x0, x1) = (item.rect.x, item.rect.x + item.rect.width);
     let mut column: Vec<&EditorLine> = before
         .lines
@@ -469,7 +469,7 @@ pub(crate) fn continue_on_next_page(
     let unavailable = || no_next_page(format!("page {} has no room for the rest of the text", item.page));
     let (drawn, _) = apply_operation(bytes, &add, fonts, true)
         .map_err(|error| if error.code == OVERFLOW { unavailable() } else { error })?;
-    let after = PageTextLayout::from_bytes(&drawn, page)?;
+    let after = crate::overlay::layout(&drawn, page)?;
     let edited = flow::edited_glyphs(&before, &after);
     let gap = 0.5 * item.size * item.line_height;
     let block = ([x0, top + gap, x1, top + gap], top + gap);
@@ -480,7 +480,7 @@ pub(crate) fn continue_on_next_page(
         Some(room) if !room.groups.is_empty() => flow::push(&drawn, item.page, &after, &room)?,
         _ => drawn,
     };
-    let layout = PageTextLayout::from_bytes(&moved, page)?;
+    let layout = crate::overlay::layout(&moved, page)?;
     if layout.text != after.text {
         return Err(EditorError::new(
             "EDITOR_TEXT_LAYOUT_FAILED",
@@ -556,7 +556,7 @@ pub(crate) fn ensure_kept(
         | EditorOperation::AddText { page, .. } => *page,
         _ => return Ok(()),
     };
-    let before = PageTextLayout::from_bytes(input, page as usize)?;
+    let before = crate::overlay::layout(input, page as usize)?;
     let requested = match operation {
         EditorOperation::ReplaceText { start, end, text, .. } => {
             // The edited paragraphs' text after the replacement.
@@ -588,13 +588,13 @@ pub(crate) fn ensure_kept(
         }
         _ => return Ok(()),
     };
-    let after = PageTextLayout::from_bytes(output, page as usize)?;
+    let after = crate::overlay::layout(output, page as usize)?;
     match &report.continued {
         Some(continued) => {
             if !contains(&after.text, &continued.kept) {
                 return Err(lost(page, &continued.kept));
             }
-            let next = PageTextLayout::from_bytes(output, page as usize + 1)?;
+            let next = crate::overlay::layout(output, page as usize + 1)?;
             if !contains(&next.text, &continued.rest) {
                 return Err(lost(page + 1, &continued.rest));
             }

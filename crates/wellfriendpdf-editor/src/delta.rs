@@ -138,8 +138,16 @@ pub fn between(before: &Document, after: &Document) -> ObjectDelta {
 
 /// The delta of an operation that turned `before` into `after`.
 pub fn compute(before: &[u8], after: &[u8]) -> Result<ObjectDelta, EditorError> {
-    let a = overlay::load(before)?;
-    let b = overlay::load(after)?;
+    // Read-only: the parsed documents are shared, not copied.
+    let read = |bytes: &[u8]| {
+        let document = overlay::shared(bytes)
+            .map_err(|error| EditorError::new("EDITOR_PDF_INVALID", format!("the PDF could not be parsed: {error}")))?;
+        if document.is_encrypted() {
+            return Err(EditorError::new("EDITOR_PDF_ENCRYPTED", "encrypted PDFs must be unlocked before editing"));
+        }
+        Ok(document)
+    };
+    let (a, b) = (read(before)?, read(after)?);
     Ok(between(&a, &b))
 }
 

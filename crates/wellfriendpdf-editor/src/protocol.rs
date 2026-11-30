@@ -192,7 +192,7 @@ fn replay_structure(
 /// The text a redaction removes from a window's page 1: each run of
 /// consecutive glyphs under the area.
 fn redacted_runs(window: &[u8], rect: &crate::ops::Rect) -> Vec<String> {
-    let Ok(layout) = wellfriendpdf_engine::PageTextLayout::from_bytes(window, 1) else { return Vec::new() };
+    let Ok(layout) = crate::overlay::layout(window, 1) else { return Vec::new() };
     let area = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
     let mut runs = Vec::new();
     let mut run = String::new();

@@ -26,6 +26,7 @@ pub mod overlay;
 pub mod pages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
+pub mod render;
 pub mod restyle;
 pub mod text_layer;
 mod text_fonts;

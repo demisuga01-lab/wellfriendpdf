@@ -407,7 +407,7 @@ pub fn restyle_range(
     fonts: &dyn FontSource,
     report: &mut OperationReport,
 ) -> Result<Vec<u8>, EditorError> {
-    let layout = PageTextLayout::from_bytes(input, style.page as usize)?;
+    let layout = crate::overlay::layout(input, style.page as usize)?;
     if style.start >= style.end || style.end > layout.len() || layout.text_in([style.start, style.end]) != style.expected {
         return Err(EditorError::new(
             "EDITOR_TEXT_STALE",
@@ -688,7 +688,7 @@ pub fn restyle_range(
     if style.underline {
         out = underline(&out, style, &reading, &selected)?;
     }
-    let after = PageTextLayout::from_bytes(&out, style.page as usize)?;
+    let after = crate::overlay::layout(&out, style.page as usize)?;
     let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     if visible(&after.text) != visible(&layout.text) {
         return Err(EditorError::new(
@@ -773,7 +773,7 @@ fn replace_contents_entry(document: &mut Document, page: ObjectId, from: ObjectI
 /// Draw a thin line under each line's part of the range (read from the
 /// restyled page), in the colour of its text, after the page content.
 fn underline(bytes: &[u8], style: &RangeStyle<'_>, reading: &Reading, selected: &[usize]) -> Result<Vec<u8>, EditorError> {
-    let layout = PageTextLayout::from_bytes(bytes, style.page as usize)?;
+    let layout = crate::overlay::layout(bytes, style.page as usize)?;
     let mut drawing = String::new();
     let fmt = |v: f64| {
         let r = (v * 1000.0).round() / 1000.0;

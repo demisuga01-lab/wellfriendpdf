@@ -7,7 +7,7 @@ use wellfriendpdf_editor::{
     apply_operation, ops::validate_operation, EditorOperation, MemoryFonts,
 };
 use wellfriendpdf_engine::{
-    CancelToken, ContentEngine, PageTextLayout, RenderDocumentCache, RenderMode,
+    CancelToken, ContentEngine, RenderDocumentCache, RenderMode,
 };
 
 fn js_err(error: impl std::fmt::Display) -> JsValue {
@@ -22,6 +22,31 @@ fn lopdf_fonts(bytes: &[u8], page: u32) -> Vec<wellfriendpdf_editor::SourceFont>
     wellfriendpdf_editor::overlay::load(bytes)
         .map(|document| wellfriendpdf_editor::fonts::page_fonts(&document, page))
         .unwrap_or_default()
+}
+
+/// `{width, height, data}` with the image's pixels as RGBA.
+fn rgba_object(raw: wellfriendpdf_engine::RawImage) -> Result<Object, JsValue> {
+    let pixels = raw.width as usize * raw.height as usize;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match raw.channels {
+        4 => rgba = raw.pixels,
+        3 => {
+            for chunk in raw.pixels.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+        }
+        1 => {
+            for g in raw.pixels {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        other => return Err(js_err(format!("unexpected render channel count {other}"))),
+    }
+    let result = Object::new();
+    Reflect::set(&result, &"width".into(), &raw.width.into())?;
+    Reflect::set(&result, &"height".into(), &raw.height.into())?;
+    Reflect::set(&result, &"data".into(), &Uint8ClampedArray::from(rgba.as_slice()).into())?;
+    Ok(result)
 }
 
 #[wasm_bindgen]
@@ -106,31 +131,30 @@ impl PdfEditorSession {
                 &mut self.cache,
             )
             .map_err(js_err)?;
-        let raw = buffer.into_raw_image();
-        let pixels = raw.width as usize * raw.height as usize;
-        let mut rgba = Vec::with_capacity(pixels * 4);
-        match raw.channels {
-            4 => rgba = raw.pixels,
-            3 => {
-                for chunk in raw.pixels.as_chunks::<3>().0 {
-                    rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-                }
-            }
-            1 => {
-                for g in raw.pixels {
-                    rgba.extend_from_slice(&[g, g, g, 255]);
-                }
-            }
-            other => return Err(js_err(format!("unexpected render channel count {other}"))),
-        }
-        let result = Object::new();
-        Reflect::set(&result, &"width".into(), &raw.width.into())?;
-        Reflect::set(&result, &"height".into(), &raw.height.into())?;
-        Reflect::set(
-            &result,
-            &"data".into(),
-            &Uint8ClampedArray::from(rgba.as_slice()).into(),
-        )?;
+        Ok(rgba_object(buffer.into_raw_image())?.into())
+    }
+
+    /// Render only the part of a page under the user-space rectangle
+    /// `rect_json` (`{x, y, width, height}`, e.g. an operation report's
+    /// `changedRegion` as `[x0, y0, x1, y1]` turned into a rectangle) at
+    /// `dpi`: `{x, y, width, height, data}`, where `x` and `y` are the
+    /// region's pixel offset in the full page bitmap at that dpi and `data`
+    /// its RGBA pixels, exactly the full render's pixels there. The region is
+    /// grown by two pixels and clipped to the page; `null` when it misses
+    /// the page.
+    #[wasm_bindgen(js_name = renderRegion)]
+    pub fn render_region(&mut self, page: usize, dpi: u32, rect_json: &str) -> Result<JsValue, JsValue> {
+        let value: serde_json::Value = serde_json::from_str(rect_json).map_err(js_err)?;
+        let field = |name: &str| value.get(name).and_then(serde_json::Value::as_f64).ok_or_else(|| js_err(format!("the region needs a numeric {name}")));
+        let (x, y, width, height) = (field("x")?, field("y")?, field("width")?, field("height")?);
+        let rect = [x, y, x + width, y + height];
+        let Some(tile) = wellfriendpdf_editor::render::region_tile(&self.engine, page, dpi, rect).map_err(editor_err)? else {
+            return Ok(JsValue::NULL);
+        };
+        let raw = wellfriendpdf_editor::render::render_tile(&self.engine, &mut self.cache, page, dpi, tile).map_err(editor_err)?;
+        let result = rgba_object(raw)?;
+        Reflect::set(&result, &"x".into(), &tile.x.into())?;
+        Reflect::set(&result, &"y".into(), &tile.y.into())?;
         Ok(result.into())
     }
 
@@ -138,7 +162,8 @@ impl PdfEditorSession {
     /// boxes with font resources and sizes, lines, paragraphs.
     #[wasm_bindgen(js_name = textLayout)]
     pub fn text_layout(&self, page: usize) -> Result<String, JsValue> {
-        let layout = PageTextLayout::build(&self.engine, page).map_err(js_err)?;
+        // The layout the last edit's checks built for these bytes, if any.
+        let layout = wellfriendpdf_editor::overlay::layout(&self.bytes, page).map_err(js_err)?;
         let fonts = lopdf_fonts(&self.bytes, page as u32);
         let mut value = serde_json::to_value(&layout).map_err(js_err)?;
         value["transform72"] = serde_json::json!(layout.device_transform(72));

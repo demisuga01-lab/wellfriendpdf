@@ -561,7 +561,7 @@ pub fn apply_operation(
             // The rewrite writes every number to four decimals.
             let kept = crate::content_bytes::preserve_within(input, bytes.clone(), 1e-4);
             let area = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
-            let clear = PageTextLayout::from_bytes(&kept, *page as usize).is_ok_and(|layout| {
+            let clear = crate::overlay::layout(&kept, *page as usize).is_ok_and(|layout| {
                 !layout.glyphs.iter().any(|g| {
                     !g.text.trim().is_empty() && g.bbox[0] < area[2] && g.bbox[2] > area[0] && g.bbox[1] < area[3] && g.bbox[3] > area[1]
                 })
@@ -570,6 +570,18 @@ pub fn apply_operation(
         }
         // Page structure renumbers pages and rewrites no content.
         other if other.restructures_pages() => bytes,
+        // Annotations and links are not content, and added content
+        // is merged as new streams beside the page's own: no existing
+        // content stream is written again.
+        EditorOperation::AddAnnotation { .. }
+        | EditorOperation::EditAnnotation { .. }
+        | EditorOperation::AddLink { .. }
+        | EditorOperation::AddText { .. }
+        | EditorOperation::AddImage { .. }
+        | EditorOperation::AddShape { .. }
+        | EditorOperation::AddLine { .. }
+        | EditorOperation::AddWhiteout { .. }
+        | EditorOperation::RotatePage { .. } => bytes,
         _ => crate::content_bytes::preserve(input, bytes),
     };
     // No text operation may lose the words it was asked to show.
@@ -901,7 +913,7 @@ fn replace_text(
     report: &mut OperationReport,
 ) -> Result<Vec<u8>, EditorError> {
     let page = page as usize;
-    let before = PageTextLayout::from_bytes(input, page)?;
+    let before = crate::overlay::layout(input, page)?;
     if end > before.len() || start > end || before.text_in([start, end]) != expected {
         return Err(EditorError::new(
             "EDITOR_TEXT_STALE",
@@ -1062,7 +1074,7 @@ fn attempt(
     source_fonts: &[String],
 ) -> Result<Attempt, EditorError> {
     let (bytes, _) = apply_reflow_region(input, request)?;
-    let layout = PageTextLayout::from_bytes(&bytes, page)?;
+    let layout = crate::overlay::layout(&bytes, page)?;
     let [start, end] = request.target_logical_scalar_range.unwrap_or([0, 0]);
     let prefix = before.text_in([0, start]);
     let suffix = before.text_in([end, before.len()]);
@@ -1094,7 +1106,7 @@ fn attempt(
 
 /// Page font resource names (the source fonts before an edit).
 fn font_resources(bytes: &[u8], page: u32) -> Vec<String> {
-    lopdf::Document::load_mem(bytes)
+    crate::overlay::parse(bytes)
         .map(|document| {
             crate::fonts::page_fonts(&document, page)
                 .into_iter()
@@ -1200,7 +1212,7 @@ fn redact(
             })
             .count()
     };
-    let before = PageTextLayout::from_bytes(input, page as usize)
+    let before = crate::overlay::layout(input, page as usize)
         .ok()
         .map(|l| inside(&l));
     let mut editor = PdfEditor::open_bytes(input.to_vec())?;
@@ -1214,7 +1226,7 @@ fn redact(
     )?;
     let out = editor.save_to_bytes(EditMode::FullRewrite)?;
     verify_redaction(
-        PageTextLayout::from_bytes(&out, page as usize)
+        crate::overlay::layout(&out, page as usize)
             .map(|l| inside(&l))
             .map_err(|e| e.to_string()),
     )?;

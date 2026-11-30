@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use wellfriendpdf_engine::PageTextLayout;
+
 
 use crate::apply::{apply_operation, OperationReport};
 use crate::content_objects::{page_content_objects, ContentObjectSelector};
@@ -276,7 +276,7 @@ fn carried(operation: &EditorOperation, selector: Option<ContentObjectSelector>,
 }
 
 fn layout_text(bytes: &[u8], page: u32) -> Result<String, EditorError> {
-    Ok(PageTextLayout::from_bytes(bytes, page as usize)?.text)
+    Ok(crate::overlay::layout(bytes, page as usize)?.text)
 }
 
 /// Apply a batch; the sub-reports go into `report.reports`.

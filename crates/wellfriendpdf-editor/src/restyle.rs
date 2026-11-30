@@ -66,7 +66,7 @@ impl Restyle<'_> {
 /// The size of the text in `[start, end)` (of the paragraph at `start` for
 /// an insertion): what a `shrink` starts from.
 pub(crate) fn text_size(input: &[u8], page: u32, start: usize, end: usize) -> Result<f64, EditorError> {
-    let layout = PageTextLayout::from_bytes(input, page as usize)?;
+    let layout = crate::overlay::layout(input, page as usize)?;
     let (from, to) = if start < end {
         (start, end)
     } else {
@@ -148,7 +148,7 @@ pub fn restyle_text(
     report: &mut OperationReport,
 ) -> Result<Vec<u8>, EditorError> {
     let page = restyle.page as usize;
-    let before = PageTextLayout::from_bytes(input, page)?;
+    let before = crate::overlay::layout(input, page)?;
     if restyle.start >= restyle.end
         || restyle.end > before.len()
         || before.text_in([restyle.start, restyle.end]) != restyle.expected
@@ -292,7 +292,7 @@ pub(crate) fn make_room(
         overflow::shortfall(after, edited, grown + room.overflow, page as u32)
     };
     let mut out = out;
-    let mut after = PageTextLayout::from_bytes(&out, page)?;
+    let mut after = crate::overlay::layout(&out, page)?;
     let mut edited = flow::edited_glyphs(before, &after);
     let mut room = room_for(&out, &after, &edited)?;
     let reset_holder;
@@ -315,7 +315,7 @@ pub(crate) fn make_room(
                     overflow::note_continued(report, page as u32 + 1, total - kept, total);
                     continued = Some((reset.item(""), fonts, kept_text, rest));
                 }
-                after = PageTextLayout::from_bytes(&out, page)?;
+                after = crate::overlay::layout(&out, page)?;
                 edited = flow::edited_glyphs(before, &after);
                 room = room_for(&out, &after, &edited)?;
             }
@@ -328,7 +328,7 @@ pub(crate) fn make_room(
         }
         if !room.groups.is_empty() {
             let pushed = flow::push(&out, page as u32, &after, &room)?;
-            let moved = PageTextLayout::from_bytes(&pushed, page)?;
+            let moved = crate::overlay::layout(&pushed, page)?;
             if moved.text != after.text || moved.glyphs.len() != after.glyphs.len() {
                 return Err(EditorError::new(
                     "EDITOR_TEXT_LAYOUT_FAILED",
@@ -460,7 +460,7 @@ fn transaction(
         request.line_height = line_height;
     }
     let (edited, _) = apply_reflow_region(input, &request)?;
-    let after = PageTextLayout::from_bytes(&edited, page)?;
+    let after = crate::overlay::layout(&edited, page)?;
     let expected_page = format!(
         "{}{new_text}{}",
         before.text_in([0, restyle.start]),
@@ -609,7 +609,7 @@ impl<'a> Reset<'a> {
             overflow: TextOverflow::Refuse,
         };
         let removed_by = |bytes: Vec<u8>| -> Result<Vec<u8>, EditorError> {
-            let left = PageTextLayout::from_bytes(&bytes, restyle.page as usize)?;
+            let left = crate::overlay::layout(&bytes, restyle.page as usize)?;
             if restyle.expected.chars().count() > 3 && left.text.contains(restyle.expected) {
                 return Err(EditorError::new("EDITOR_TEXT_LAYOUT_FAILED", "the paragraph could not be removed"));
             }
@@ -696,7 +696,7 @@ impl<'a> Reset<'a> {
     /// `((bytes, fonts added), words kept, words in the paragraph)`.
     #[allow(clippy::type_complexity)]
     fn fit(&self, lowest: f64) -> Result<((Vec<u8>, Vec<String>), usize, usize), EditorError> {
-        let before = PageTextLayout::from_bytes(&self.removed, self.page as usize)?;
+        let before = crate::overlay::layout(&self.removed, self.page as usize)?;
         overflow::fit_words(&self.text, lowest, &before, |text| self.draw(text), |drawn| &drawn.0)
     }
 }
