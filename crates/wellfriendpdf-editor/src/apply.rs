@@ -68,9 +68,7 @@ pub fn apply_operations(
 ) -> Result<ApplyOutcome, EditorError> {
     list.validate()?;
     host_independent();
-    // The editor session read the document with its unmapped fonts
-    // recognised (`crate::recognise`); the replay starts from the same bytes.
-    let mut bytes = crate::recognise::with_recognised_text(input);
+    let mut bytes = input.to_vec();
     let mut reports = Vec::with_capacity(list.operations.len());
     for (index, operation) in list.operations.iter().enumerate() {
         let (next, mut report) =

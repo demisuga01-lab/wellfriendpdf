@@ -639,7 +639,10 @@ pub fn apply_command_bytes(
     let fonts = DirectoryFonts {
         directory: font_dir,
     };
-    let outcome = apply_operations(input, operations, &fonts, allow_signature_invalidation)?;
+    // The editor session read the document with its unmapped fonts
+    // recognised (`crate::recognise`); the replay starts from the same bytes.
+    let recognised = crate::recognise::with_recognised_text(input);
+    let outcome = apply_operations(&recognised, operations, &fonts, allow_signature_invalidation)?;
     let reopened = lopdf::Document::load_mem(&outcome.bytes).map_err(|e| {
         EditorError::new(
             "EDITOR_OUTPUT_INVALID",

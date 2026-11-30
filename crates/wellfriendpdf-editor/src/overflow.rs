@@ -481,7 +481,9 @@ pub(crate) fn continue_on_next_page(
         _ => drawn,
     };
     let layout = PageTextLayout::from_bytes(&moved, page)?;
-    if layout.text != after.text {
+    // Word spaces read from positions may differ once lines move.
+    let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if letters(&layout.text) != letters(&after.text) {
         return Err(EditorError::new(
             "EDITOR_TEXT_LAYOUT_FAILED",
             "moving the next page's column text down changed it",

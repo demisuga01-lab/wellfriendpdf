@@ -329,7 +329,10 @@ pub(crate) fn make_room(
         if !room.groups.is_empty() {
             let pushed = flow::push(&out, page as u32, &after, &room)?;
             let moved = PageTextLayout::from_bytes(&pushed, page)?;
-            if moved.text != after.text || moved.glyphs.len() != after.glyphs.len() {
+            // Moved lines may meet other text at new distances, so word
+            // spaces read from positions can differ; the text itself may not.
+            let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            if letters(&moved.text) != letters(&after.text) || moved.glyphs.len() != after.glyphs.len() {
                 return Err(EditorError::new(
                     "EDITOR_TEXT_LAYOUT_FAILED",
                     "moving the text below the edited paragraph changed it",
