@@ -13,11 +13,16 @@
 //!   visible, editable text that keeps the scan's look. The page is rendered
 //!   once by the engine; for each line the paper colour around it, the ink
 //!   colour in it, its ink top, baseline and left/right ink edges are
-//!   measured. The line's area is painted with the paper colour (the scanned
-//!   glyph pixels disappear under it) and the line is set on the measured
-//!   baseline in the chosen library font, sized so the font's ascender
-//!   height matches the scan's ink and scaled (`Tz`) to the scan's line
-//!   width. A colour the caller passes wins over the measured one.
+//!   measured. The scanned letters are taken out of the line's area: a patch
+//!   of the rendered page goes over it in which every ink pixel is filled in
+//!   from the paper around it, so the scan's tint, texture and drawings
+//!   between the letters stay (a background colour the caller passes paints
+//!   the area flat instead). The line is set on the measured baseline in the
+//!   chosen library font, sized so the font's ascender height matches the
+//!   scan's ink and scaled (`Tz`) to the scan's line width; a line whose
+//!   `replaces` names the text the scan shows keeps that text's scale
+//!   instead, so an edited word is as wide as its own letters need. A colour
+//!   the caller passes wins over the measured one.
 //!
 //! Sampling happens here, in the SDK, so the browser preview (WASM) and the
 //! server replay (native) measure the same rendered pixels with the same
@@ -29,7 +34,8 @@
 use lopdf::Document;
 use serde::{Deserialize, Serialize};
 use wellfriendpdf_engine::{
-    AuthorPageSize, ContentEngine, FontFace, GraphicsStyle, PageTextLayout, PdfBuilder, TextStyle,
+    AuthorPageSize, ContentEngine, FontFace, GraphicsStyle, ImageEncoder, PageTextLayout, PdfBuilder, RawImage,
+    TextStyle,
 };
 
 use crate::apply::OperationReport;
@@ -74,6 +80,11 @@ pub struct OcrLine {
     pub color: Option<Rgb>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Rgb>,
+    /// `convertOcrText`: the text the scan shows when `text` is an edit of it.
+    /// The new text is drawn at the horizontal scale that makes this text
+    /// fill the scanned line, rather than stretched or squeezed to the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> EditorError {
@@ -128,6 +139,10 @@ pub fn validate(lines: &[OcrLine], font: Option<&str>) -> Result<(), EditorError
         text_ok(&line.text, "line text")?;
         rect_ok(&line.rect, "line rect")?;
         chars += line.text.chars().count();
+        if let Some(replaces) = &line.replaces {
+            text_ok(replaces, "replaced text")?;
+            chars += replaces.chars().count();
+        }
         words += line.words.len();
         for word in &line.words {
             text_ok(&word.text, "word text")?;
@@ -150,7 +165,8 @@ pub fn validate(lines: &[OcrLine], font: Option<&str>) -> Result<(), EditorError
 }
 
 /// One text run to draw: `text` starting at `(x, baseline)`, scaled
-/// horizontally so its advance is `width`.
+/// horizontally so its advance is `width` (or, with `reference`, at the scale
+/// that gives `reference` that advance).
 #[derive(Debug, Clone)]
 struct Run {
     text: String,
@@ -159,6 +175,15 @@ struct Run {
     size: f64,
     width: f64,
     color: Rgb,
+    reference: Option<String>,
+}
+
+/// What hides the scanned letters under a converted line.
+enum Cover {
+    /// The area painted in one colour.
+    Flat(Rect, Rgb),
+    /// A JPEG of the rendered area without its letters, placed over `Rect`.
+    Patch(Rect, Vec<u8>),
 }
 
 /// The chosen library font, plus a fallback for characters it cannot draw.
@@ -223,7 +248,7 @@ fn author(
     input: &[u8],
     page: u32,
     faces: &Faces,
-    areas: &[(Rect, Rgb)],
+    covers: &[Cover],
     runs: &[Run],
     invisible: bool,
 ) -> Result<Vec<u8>, EditorError> {
@@ -243,16 +268,41 @@ fn author(
     };
     // Natural widths, measured with the same face the runs are drawn in.
     let mut placed: Vec<(f64, f64, f64)> = Vec::with_capacity(runs.len());
+    let mut patches = Vec::new();
+    for cover in covers {
+        if let Cover::Patch(_, jpeg) = cover {
+            patches.push(builder.add_jpeg_image(jpeg.clone())?);
+        }
+    }
     {
         let sheet = builder.add_page(AuthorPageSize::custom(x1 - x0, y1 - y0));
-        for (area, paint) in areas {
-            let style = GraphicsStyle { stroke: None, fill: Some(paint.engine()), ..GraphicsStyle::default() };
-            sheet.draw_rect(area.x - x0, area.y - y0, area.width, area.height, &style);
+        let mut patch = patches.into_iter();
+        for cover in covers {
+            match cover {
+                Cover::Flat(area, paint) => {
+                    let style = GraphicsStyle { stroke: None, fill: Some(paint.engine()), ..GraphicsStyle::default() };
+                    sheet.draw_rect(area.x - x0, area.y - y0, area.width, area.height, &style);
+                }
+                Cover::Patch(area, _) => {
+                    if let Some(image) = patch.next() {
+                        sheet.draw_image(image, area.x - x0, area.y - y0, area.width, area.height);
+                    }
+                }
+            }
         }
         for run in runs {
             let style = TextStyle::new(face, run.size).fill(run.color.engine());
             let natural = sheet.text_width(run.text.trim_end(), &style)?.max(0.01);
-            let scale = (100.0 * run.width / natural).clamp(10.0, 1000.0);
+            let fitted = match run.reference.as_deref().map(str::trim) {
+                Some(reference) if !reference.is_empty() => sheet.text_width(reference, &style)?.max(0.01),
+                _ => natural,
+            };
+            // Within 70–140% of the font's own width an edited line keeps the
+            // scan's proportions; outside it the scan was read badly.
+            let scale = match run.reference {
+                Some(_) => (100.0 * run.width / fitted).clamp(70.0, 140.0),
+                None => (100.0 * run.width / natural).clamp(10.0, 1000.0),
+            };
             placed.push((run.x - x0, run.baseline - y0, scale));
             sheet.draw_text(run.text.clone(), run.x - x0, run.baseline - y0, &style)?;
         }
@@ -523,7 +573,7 @@ pub fn add_text_layer(
             // A space after each word but the last keeps words apart in the
             // extracted text; the scale is set for the word itself.
             let text = if index < last { format!("{text} ") } else { text };
-            runs.push(Run { text, x: rect.x, baseline, size, width: rect.width, color: Paint::BLACK });
+            runs.push(Run { text, x: rect.x, baseline, size, width: rect.width, color: Paint::BLACK, reference: None });
         }
         region = Some(union(region, line.rect));
     }
@@ -635,34 +685,46 @@ struct Measured {
     ink: Option<[f64; 3]>,
     /// Ink extent in pixels: left, top (ascenders), right, baseline.
     extent: Option<[usize; 4]>,
+    /// Luminance (0–255) below which a pixel is ink.
+    threshold: f64,
 }
 
-/// Paper is the bright majority of a ring around the line box; ink is every
-/// pixel inside the box clearly darker than the paper.
+/// Ink is clearly darker than the paper.
+fn ink_threshold(paper: [f64; 3]) -> f64 {
+    let luminance = 0.2126 * paper[0] * 255.0 + 0.7152 * paper[1] * 255.0 + 0.0722 * paper[2] * 255.0;
+    luminance - (luminance * 0.3).max(40.0)
+}
+
+/// The most common colour of `pixels`: the mean of the pixels in the fullest
+/// cell of a 16-level-per-channel histogram and the cells around it.
+fn dominant(pixels: &[[u8; 3]]) -> [f64; 3] {
+    let cell = |p: &[u8; 3]| (usize::from(p[0] >> 4) << 8) | (usize::from(p[1] >> 4) << 4) | usize::from(p[2] >> 4);
+    let mut counts = vec![0usize; 4096];
+    for p in pixels {
+        counts[cell(p)] += 1;
+    }
+    let peak = (0..4096).max_by_key(|&i| (counts[i], std::cmp::Reverse(i))).unwrap_or(0);
+    let (pr, pg, pb) = ((peak >> 8) as i32, ((peak >> 4) & 15) as i32, (peak & 15) as i32);
+    let near: Vec<[u8; 3]> = pixels
+        .iter()
+        .copied()
+        .filter(|p| ((p[0] >> 4) as i32 - pr).abs() <= 1 && ((p[1] >> 4) as i32 - pg).abs() <= 1 && ((p[2] >> 4) as i32 - pb).abs() <= 1)
+        .collect();
+    if near.is_empty() { [1.0, 1.0, 1.0] } else { mean(&near) }
+}
+
+/// Paper is the most common colour of the line box and a ring around it (a
+/// bright ring alone can be the page margin next to a picture the letters
+/// sit on); ink is every pixel inside the box clearly darker than the paper.
 fn measure(raster: &Raster, rect: &Rect) -> Measured {
     let inner = raster.pixel_box(rect, 0.0);
     let outer = raster.pixel_box(rect, 3.0);
-    let mut ring = Vec::new();
-    for y in outer[1]..outer[3] {
-        for x in outer[0]..outer[2] {
-            let inside = x >= inner[0] && x < inner[2] && y >= inner[1] && y < inner[3];
-            if !inside {
-                ring.push(raster.pixel(x, y));
-            }
-        }
-    }
-    if ring.is_empty() {
-        for y in inner[1]..inner[3] {
-            for x in inner[0]..inner[2] {
-                ring.push(raster.pixel(x, y));
-            }
-        }
-    }
-    ring.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
-    let bright = if ring.len() >= 4 { &ring[ring.len() / 2..ring.len() * 9 / 10 + 1] } else { &ring[..] };
-    let paper = if bright.is_empty() { [1.0, 1.0, 1.0] } else { mean(bright) };
-    let paper_luminance = 0.2126 * paper[0] * 255.0 + 0.7152 * paper[1] * 255.0 + 0.0722 * paper[2] * 255.0;
-    let threshold = paper_luminance - (paper_luminance * 0.3).max(40.0);
+    let around: Vec<[u8; 3]> = (outer[1]..outer[3])
+        .flat_map(|y| (outer[0]..outer[2]).map(move |x| (x, y)))
+        .map(|(x, y)| raster.pixel(x, y))
+        .collect();
+    let paper = dominant(&around);
+    let threshold = ink_threshold(paper);
     let (w, h) = (inner[2].saturating_sub(inner[0]), inner[3].saturating_sub(inner[1]));
     let mut rows = vec![0usize; h];
     let mut columns = vec![0usize; w];
@@ -678,7 +740,7 @@ fn measure(raster: &Raster, rect: &Rect) -> Measured {
         }
     }
     if ink.len() < 4 {
-        return Measured { paper, ink: None, extent: None };
+        return Measured { paper, ink: None, extent: None, threshold };
     }
     ink.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
     let core = &ink[..(ink.len() * 3 / 10).max(1)];
@@ -693,7 +755,234 @@ fn measure(raster: &Raster, rect: &Rect) -> Measured {
         paper,
         ink: Some(mean(core)),
         extent: Some([inner[0] + left, inner[1] + top, inner[0] + right, inner[1] + baseline]),
+        threshold,
     }
+}
+
+/// JPEG quality of an erased patch.
+const PATCH_QUALITY: u8 = 90;
+/// RGB distance (0–255 per channel) from the paper beyond which a pixel of an
+/// erased area is ink whatever its lightness.
+const INK_COLOUR_DISTANCE: f64 = 50.0;
+
+/// The rendered `area` with its letters taken out, as a JPEG and the exact
+/// user-space box of its pixels. Ink pixels (darker than `threshold`, grown
+/// by about a point to take their anti-aliased edges) are filled in from the
+/// pixels around them, ring by ring from the outside in, then softened; every
+/// other pixel is the scan as rendered, so the patch meets its surroundings
+/// without an edge. Only paper-like pixels seed the fill: a page margin far
+/// brighter than the paper (or ink just outside the area) would bleed into
+/// the letters' place. None when the area has no ink or no paper to fill from.
+fn erased(raster: &Raster, area: &Rect, paper: [f64; 3], threshold: f64) -> Option<(Rect, Vec<u8>)> {
+    let paper_luminance = 0.2126 * paper[0] * 255.0 + 0.7152 * paper[1] * 255.0 + 0.0722 * paper[2] * 255.0;
+    let brightest = paper_luminance + (paper_luminance * 0.15).max(25.0);
+    let tint = [paper[0] * 255.0, paper[1] * 255.0, paper[2] * 255.0];
+    // Coloured letters (a red title on tan paper) can be nearly as light as
+    // the paper: a colour far from the paper's is ink too.
+    let off_paper = |p: [u8; 3]| (0..3).map(|c| (f64::from(p[c]) - tint[c]).powi(2)).sum::<f64>() > INK_COLOUR_DISTANCE * INK_COLOUR_DISTANCE;
+    let [x0, y0, x1, y1] = raster.pixel_box(area, 0.0);
+    let (w, h) = (x1.checked_sub(x0)?, y1.checked_sub(y0)?);
+    if w == 0 || h == 0 || w > usize::from(u16::MAX) || h > usize::from(u16::MAX) {
+        return None;
+    }
+    // A margin of scan pixels around the area seeds the fill at its edges.
+    const MARGIN: usize = 3;
+    let (ex0, ey0) = (x0.saturating_sub(MARGIN), y0.saturating_sub(MARGIN));
+    let (ex1, ey1) = ((x1 + MARGIN).min(raster.width), (y1 + MARGIN).min(raster.height));
+    let (ew, eh) = (ex1 - ex0, ey1 - ey0);
+    let mut values: Vec<[f32; 3]> = Vec::with_capacity(ew * eh);
+    let mut ink = vec![false; ew * eh];
+    let mut paperlike = vec![false; ew * eh];
+    for y in ey0..ey1 {
+        for x in ex0..ex1 {
+            let p = raster.pixel(x, y);
+            values.push([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]);
+            let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+            let l = luminance(p);
+            let far = off_paper(p);
+            // Far brighter than the paper (a page margin) is never ink.
+            ink[(y - ey0) * ew + (x - ex0)] = inside && (l < threshold || (far && l <= brightest));
+            paperlike[(y - ey0) * ew + (x - ex0)] = l >= threshold && l <= brightest && !far;
+        }
+    }
+    if !ink.iter().any(|i| *i) {
+        return None;
+    }
+    // Grow the ink (square neighbourhood, separable), inside the area only.
+    let grow = (raster.scale() * 0.75).round().max(1.0) as usize;
+    let mut rows = vec![false; ew * eh];
+    for y in 0..eh {
+        for x in 0..ew {
+            if ink[y * ew + x] {
+                for nx in x.saturating_sub(grow)..(x + grow + 1).min(ew) {
+                    rows[y * ew + nx] = true;
+                }
+            }
+        }
+    }
+    let mut hole = vec![false; ew * eh];
+    for y in 0..eh {
+        for x in 0..ew {
+            if rows[y * ew + x] {
+                for ny in y.saturating_sub(grow)..(y + grow + 1).min(eh) {
+                    hole[ny * ew + x] = true;
+                }
+            }
+        }
+    }
+    for y in 0..eh {
+        for x in 0..ew {
+            let (gx, gy) = (ex0 + x, ey0 + y);
+            if !(gx >= x0 && gx < x1 && gy >= y0 && gy < y1) {
+                hole[y * ew + x] = false;
+            }
+        }
+    }
+    let filled: Vec<usize> = (0..ew * eh).filter(|&i| hole[i]).collect();
+    if filled.len() == ew * eh {
+        return None;
+    }
+    // Each hole pixel first takes the inverse-square-distance mean of the
+    // nearest seed left, right, above and below it (smooth gradients across
+    // wide letters); the peel below fills what no direction reaches.
+    let mut nearest = vec![[usize::MAX; 4]; ew * eh];
+    for y in 0..eh {
+        let mut last = usize::MAX;
+        for x in 0..ew {
+            let i = y * ew + x;
+            if !hole[i] && paperlike[i] { last = i; }
+            nearest[i][0] = last;
+        }
+        let mut last = usize::MAX;
+        for x in (0..ew).rev() {
+            let i = y * ew + x;
+            if !hole[i] && paperlike[i] { last = i; }
+            nearest[i][1] = last;
+        }
+    }
+    for x in 0..ew {
+        let mut last = usize::MAX;
+        for y in 0..eh {
+            let i = y * ew + x;
+            if !hole[i] && paperlike[i] { last = i; }
+            nearest[i][2] = last;
+        }
+        let mut last = usize::MAX;
+        for y in (0..eh).rev() {
+            let i = y * ew + x;
+            if !hole[i] && paperlike[i] { last = i; }
+            nearest[i][3] = last;
+        }
+    }
+    let mut reached = vec![false; ew * eh];
+    for &i in &filled {
+        let (x, y) = ((i % ew) as f32, (i / ew) as f32);
+        let mut sum = [0.0f32; 3];
+        let mut weight = 0.0f32;
+        for &j in &nearest[i] {
+            if j == usize::MAX {
+                continue;
+            }
+            let d = (x - (j % ew) as f32).abs() + (y - (j / ew) as f32).abs();
+            let w = 1.0 / (d * d).max(1.0);
+            for c in 0..3 {
+                sum[c] += values[j][c] * w;
+            }
+            weight += w;
+        }
+        if weight > 0.0 {
+            values[i] = [sum[0] / weight, sum[1] / weight, sum[2] / weight];
+            reached[i] = true;
+        }
+    }
+    // Onion peel: each pass fills the hole pixels touching seeds with the
+    // mean of those seeds (paper-like pixels, then the filled ones); when no
+    // hole pixel touches a seed any more, any pixel outside the hole serves.
+    let mut known: Vec<bool> = (0..ew * eh).map(|i| (!hole[i] && paperlike[i]) || reached[i]).collect();
+    let mut open: Vec<usize> = filled.iter().copied().filter(|&i| !reached[i]).collect();
+    let mut any_neighbour = false;
+    while !open.is_empty() {
+        let mut next = Vec::with_capacity(open.len());
+        let mut done = Vec::new();
+        if any_neighbour {
+            for i in 0..ew * eh {
+                if !hole[i] {
+                    known[i] = true;
+                }
+            }
+        }
+        for &i in &open {
+            let (x, y) = (i % ew, i / ew);
+            let mut sum = [0.0f32; 3];
+            let mut n = 0.0f32;
+            for ny in y.saturating_sub(1)..(y + 2).min(eh) {
+                for nx in x.saturating_sub(1)..(x + 2).min(ew) {
+                    let j = ny * ew + nx;
+                    if known[j] {
+                        for c in 0..3 {
+                            sum[c] += values[j][c];
+                        }
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                done.push((i, [sum[0] / n, sum[1] / n, sum[2] / n]));
+            } else {
+                next.push(i);
+            }
+        }
+        if done.is_empty() {
+            if any_neighbour {
+                break;
+            }
+            any_neighbour = true;
+            continue;
+        }
+        for (i, value) in done {
+            values[i] = value;
+            known[i] = true;
+        }
+        open = next;
+    }
+    // Soften the streaks the peel leaves (filled pixels only, from filled
+    // and paper-like pixels).
+    let blend: Vec<bool> = (0..ew * eh).map(|i| hole[i] || paperlike[i]).collect();
+    for _ in 0..3 {
+        let before = values.clone();
+        for &i in &filled {
+            let (x, y) = (i % ew, i / ew);
+            let mut sum = [0.0f32; 3];
+            let mut n = 0.0f32;
+            for ny in y.saturating_sub(2)..(y + 3).min(eh) {
+                for nx in x.saturating_sub(2)..(x + 3).min(ew) {
+                    let j = ny * ew + nx;
+                    if blend[j] {
+                        for c in 0..3 {
+                            sum[c] += before[j][c];
+                        }
+                        n += 1.0;
+                    }
+                }
+            }
+            if n > 0.0 {
+                values[i] = [sum[0] / n, sum[1] / n, sum[2] / n];
+            }
+        }
+    }
+    let mut pixels = Vec::with_capacity(w * h * 3);
+    for y in (y0 - ey0)..(y1 - ey0) {
+        for x in (x0 - ex0)..(x1 - ex0) {
+            for c in values[y * ew + x] {
+                pixels.push(c.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    let image = RawImage { width: w as u32, height: h as u32, channels: 3, bits_per_sample: 8, pixels };
+    let jpeg = ImageEncoder::encode_jpeg(&image, PATCH_QUALITY).ok()?;
+    let [ax, ay] = raster.user(x0 as f64, y1 as f64);
+    let [bx, by] = raster.user(x1 as f64, y0 as f64);
+    Some((Rect { x: ax.min(bx), y: ay.min(by), width: (bx - ax).abs(), height: (by - ay).abs() }, jpeg))
 }
 
 fn rgb_of(value: [f64; 3]) -> Rgb {
@@ -716,12 +1005,11 @@ pub fn convert_ocr_text(
     let raster = Raster::render(input, page, layout)?;
     let px = raster.scale();
     let pad = 0.75; // points of paper added around each line area
-    let mut areas = Vec::with_capacity(lines.len());
+    let mut covers = Vec::with_capacity(lines.len());
     let mut runs = Vec::with_capacity(lines.len());
     let mut region: Option<[f64; 4]> = None;
     for line in lines {
         let measured = measure(&raster, &line.rect);
-        let paper = line.background.clone().unwrap_or_else(|| rgb_of(measured.paper));
         let ink = line.color.clone().or_else(|| measured.ink.map(rgb_of)).unwrap_or(Paint::BLACK);
         let text = line.text.trim().to_owned();
         let (x, baseline, size, width, area) = match measured.extent {
@@ -742,15 +1030,23 @@ pub fn convert_ocr_text(
         };
         let area = Rect { x: area[0] - pad, y: area[1] - pad, width: area[2] - area[0] + 2.0 * pad, height: area[3] - area[1] + 2.0 * pad };
         region = Some(union(region, area));
-        areas.push((area, paper));
-        runs.push(Run { text, x, baseline, size, width, color: ink });
+        match &line.background {
+            Some(paper) => covers.push(Cover::Flat(area, paper.clone())),
+            None => match erased(&raster, &area, measured.paper, measured.threshold) {
+                Some((rect, jpeg)) => covers.push(Cover::Patch(rect, jpeg)),
+                None if measured.ink.is_some() => covers.push(Cover::Flat(area, rgb_of(measured.paper))),
+                None => {}
+            },
+        }
+        let reference = line.replaces.as_deref().map(str::trim).filter(|r| !r.is_empty() && *r != text).map(str::to_owned);
+        runs.push(Run { text, x, baseline, size, width, color: ink, reference });
     }
     report.changed_region = region;
     report.notes.push(format!(
-        "Converted {} scanned line{} to editable text in {}; the scanned letters under them are painted over with the paper colour.",
+        "Converted {} scanned line{} to editable text in {}; the scanned letters under them are filled in from the page around them.",
         lines.len(),
         if lines.len() == 1 { "" } else { "s" },
         faces.id
     ));
-    author(input, page, &faces, &areas, &runs, false)
+    author(input, page, &faces, &covers, &runs, false)
 }

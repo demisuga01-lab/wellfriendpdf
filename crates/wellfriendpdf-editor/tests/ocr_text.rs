@@ -128,7 +128,7 @@ fn truth(source: &[u8]) -> Vec<OcrLine> {
             Some(acc.map_or(b, |a| union(a, b)))
         });
         let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-        lines.push(OcrLine { text, rect: rect(bbox.unwrap()), words, color: None, background: None });
+        lines.push(OcrLine { text, rect: rect(bbox.unwrap()), words, color: None, background: None, replaces: None });
     }
     assert_eq!(lines.len(), LINES.len(), "{:?}", lines.iter().map(|l| &l.text).collect::<Vec<_>>());
     lines
@@ -292,4 +292,66 @@ fn added_text_can_be_edited_in_place() {
     let edited = apply_operations(&outcome.bytes, &edit, &library(), false).unwrap();
     let after = PageTextLayout::from_bytes(&edited.bytes, 1).unwrap();
     assert!(after.text.contains("Signed off by the project manager"), "{:?}", after.text);
+}
+
+const TAN: [f64; 3] = [0.84, 0.74, 0.56];
+const RED: [f64; 3] = [0.75, 0.25, 0.20];
+
+/// A cover-like scan: a tan picture on a white page whose title (red, 40 pt)
+/// sits at the picture's top edge, so the line box reaches the white margin.
+fn cover_scan() -> (Vec<u8>, Vec<OcrLine>) {
+    let mut builder = PdfBuilder::new();
+    let serif = builder.register_font_bytes("LiberationSerif", SERIF.to_vec()).unwrap();
+    let page = builder.add_page(AuthorPageSize::custom(612.0, 792.0));
+    let tan = GraphicsStyle { stroke: None, fill: Some(Color::device_rgb(TAN[0], TAN[1], TAN[2])), ..GraphicsStyle::default() };
+    page.draw_rect(40.0, 300.0, 532.0, 400.0, &tan);
+    let style = TextStyle::new(serif, 40.0).fill(Color::device_rgb(RED[0], RED[1], RED[2]));
+    page.draw_text("BRINGING UP FATHER", 60.0, 668.0, &style).unwrap();
+    let source = builder.to_bytes().unwrap();
+    let scan = scanned(&source);
+    let layout = PageTextLayout::from_bytes(&source, 1).unwrap();
+    let bbox = layout.glyphs.iter().filter(|g| !g.text.trim().is_empty()).fold(None::<[f64; 4]>, |acc, g| Some(acc.map_or(g.bbox, |a| union(a, g.bbox)))).unwrap();
+    let lines = vec![OcrLine { text: "BRINGING UP FATHER".into(), rect: rect(bbox), words: Vec::new(), color: None, background: None, replaces: None }];
+    (scan, lines)
+}
+
+/// The owner's comic cover: editing its title painted a near-white block over
+/// the picture (the paper was measured on a ring reaching the white margin)
+/// and stretched the new word across the whole old line.
+#[test]
+fn an_edited_line_on_a_picture_keeps_the_picture_and_its_own_width() {
+    let (scan, lines) = cover_scan();
+    let line = &lines[0];
+    let edited = json!([{ "op": "convertOcrText", "page": 1, "font": "liberation-serif-regular",
+        "lines": [{ "text": "Hi", "rect": line.rect, "replaces": "BRINGING UP FATHER" }] }]);
+    let outcome = apply_operations(&scan, &list(edited), &library(), false).unwrap();
+    keep("ocr-cover-edited", &outcome.bytes);
+
+    // Where the old title was and the new word is not, the page is tan again.
+    let dpi = 100.0;
+    let (w, _, after) = render(&outcome.bytes, dpi as u32);
+    let px = dpi / 72.0;
+    let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
+    let (x0, x1) = (line.rect.x + line.rect.width * 0.5, line.rect.x + line.rect.width - 2.0);
+    let (y0, y1) = (line.rect.y + 2.0, (line.rect.y + line.rect.height - 2.0).min(698.0));
+    for y in ((792.0 - y1) * px) as usize..((792.0 - y0) * px) as usize {
+        for x in (x0 * px) as usize..(x1 * px) as usize {
+            let i = (y * w + x) * 3;
+            for c in 0..3 {
+                sum[c] += f64::from(after[i + c]) / 255.0;
+            }
+            n += 1.0;
+        }
+    }
+    let mean = [sum[0] / n, sum[1] / n, sum[2] / n];
+    let off = (0..3).map(|c| (mean[c] - TAN[c]).abs()).fold(0.0, f64::max);
+    eprintln!("old title area after the edit: {mean:?} (tan {TAN:?})");
+    assert!(off < 0.06, "the old title area is {mean:?}, not the picture's tan {TAN:?}");
+
+    // The new word keeps the old letters' proportions: far narrower than the line.
+    let layout = PageTextLayout::from_bytes(&outcome.bytes, 1).unwrap();
+    let glyphs: Vec<_> = layout.glyphs.iter().filter(|g| !g.text.trim().is_empty()).collect();
+    assert_eq!(glyphs.iter().map(|g| g.text.as_str()).collect::<String>(), "Hi");
+    let right = glyphs.iter().map(|g| g.bbox[2]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(right < line.rect.x + line.rect.width * 0.35, "the new word reaches x {right:.1} of a line {:.1}..{:.1}", line.rect.x, line.rect.x + line.rect.width);
 }
