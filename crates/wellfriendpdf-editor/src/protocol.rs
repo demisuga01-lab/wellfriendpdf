@@ -249,7 +249,8 @@ pub fn plan_windows(
                 .ok_or_else(|| EditorError::new("EDITOR_OPERATION_INVALID", format!("no page {insert} was inserted")))?,
             None => crate::windows::extract(engine, window.page)?,
         };
-        let mut bytes = source.clone();
+        // The browser read the window with its unmapped fonts recognised.
+        let mut bytes = crate::recognise::with_recognised_text(&source);
         for operation in &window.operations {
             if let EditorOperation::Redact { rect, .. } = operation {
                 runs.extend(redacted_runs(&bytes, rect));
@@ -515,6 +516,45 @@ pub fn run_window_stdin() -> i32 {
             .and_then(|mut file| file.write_all(&bytes))
             .map_err(|_| EditorError::new("EDITOR_IO_FAILED", "the window could not be written"))?;
         Ok(serde_json::json!({ "page": page, "outputBytes": bytes.len(), "outputSha256": sha256(&bytes) }))
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageDocumentCommand {
+    input_path: PathBuf,
+    output_path: PathBuf,
+    #[serde(default)]
+    mime_type: String,
+}
+
+/// Largest image file `image-document` reads.
+pub const MAX_IMAGE_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `image-document`: write an image as the one-page PDF the browser's
+/// `imageDocument` makes (byte for byte the same).
+pub fn run_image_document_stdin() -> i32 {
+    envelope(read_command::<ImageDocumentCommand>().and_then(|command| {
+        let io = |message: &str| EditorError::new("EDITOR_IO_FAILED", message);
+        let metadata = std::fs::metadata(&command.input_path).map_err(|_| io("the input is unavailable"))?;
+        if !metadata.is_file() || metadata.len() > MAX_IMAGE_INPUT_BYTES {
+            return Err(io("the input is unavailable or too large"));
+        }
+        let input = std::fs::read(&command.input_path).map_err(|_| io("the input is unavailable"))?;
+        let (bytes, width, height) = crate::image_document::image_document_sized(&input, &command.mime_type)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&command.output_path)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|_| file.sync_all()))
+            .map_err(|_| io("the output could not be written (it must not exist yet)"))?;
+        Ok(serde_json::json!({
+            "inputSha256": sha256(&input),
+            "outputSha256": sha256(&bytes),
+            "outputBytes": bytes.len(),
+            "width": width,
+            "height": height,
+        }))
     }))
 }
 

@@ -93,14 +93,32 @@ fn check_size(width: u32, height: u32) -> Result<(), EditorError> {
 
 /// The image as a one-page PDF (see the module documentation).
 pub fn image_document(bytes: &[u8], mime_type: &str) -> Result<Vec<u8>, EditorError> {
-    match format_for(bytes, mime_type)? {
+    image_document_sized(bytes, mime_type).map(|(pdf, _, _)| pdf)
+}
+
+/// [`image_document`] with the page's pixel size (width, height).
+pub fn image_document_sized(bytes: &[u8], mime_type: &str) -> Result<(Vec<u8>, u32, u32), EditorError> {
+    let pdf = match format_for(bytes, mime_type)? {
         ImageFormat::Jpeg => jpeg_document(bytes),
         ImageFormat::Png => samples_document(png_samples(bytes)?),
         ImageFormat::WebP => samples_document(webp_samples(bytes)?),
         ImageFormat::Gif => samples_document(gif_samples(bytes)?),
         ImageFormat::Bmp => samples_document(bmp_samples(bytes)?),
         ImageFormat::Tiff => samples_document(tiff_samples(bytes)?),
-    }
+    }?;
+    let (width, height) = page_size(&pdf).ok_or_else(|| refused("the page size could not be read back"))?;
+    Ok((pdf, width, height))
+}
+
+/// The MediaBox size this module wrote.
+fn page_size(pdf: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(pdf.get(..pdf.len().min(512))?).ok().or_else(|| {
+        let at = pdf.windows(9).position(|w| w == b"/MediaBox")?;
+        std::str::from_utf8(&pdf[at..(at + 64).min(pdf.len())]).ok()
+    })?;
+    let at = text.find("/MediaBox [0 0 ")? + "/MediaBox [0 0 ".len();
+    let mut parts = text[at..].split([' ', ']']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 // ---------------------------------------------------------------- writing

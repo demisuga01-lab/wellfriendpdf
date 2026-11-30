@@ -431,6 +431,59 @@ fn all_text(lines: &[OcrLine]) -> String {
     lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ")
 }
 
+/// Remove the invisible (render mode 3) text runs lying under `lines`
+/// (at least 60% of a run's box inside a line's box, 2 pt around it).
+/// Returns the bytes and how many runs went.
+pub(crate) fn without_invisible_text(input: &[u8], page: u32, lines: &[OcrLine]) -> Result<(Vec<u8>, usize), EditorError> {
+    use crate::content_objects::{edit_object, page_content_objects, ContentObjectKind, ObjectEdit};
+    let areas: Vec<[f64; 4]> = lines
+        .iter()
+        .map(|l| [l.rect.x - 2.0, l.rect.y - 2.0, l.rect.x + l.rect.width + 2.0, l.rect.y + l.rect.height + 2.0])
+        .collect();
+    let under = |b: [f64; 4]| {
+        let area = ((b[2] - b[0]) * (b[3] - b[1])).max(0.0);
+        if area <= 1e-6 {
+            let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+            return areas.iter().any(|a| a[0] <= cx && cx <= a[2] && a[1] <= cy && cy <= a[3]);
+        }
+        let inside: f64 = areas
+            .iter()
+            .map(|a| ((b[2].min(a[2]) - b[0].max(a[0])).max(0.0)) * ((b[3].min(a[3]) - b[1].max(a[1])).max(0.0)))
+            .sum();
+        inside >= 0.6 * area
+    };
+    let mut bytes = input.to_vec();
+    let mut removed = 0;
+    for _ in 0..3 {
+        let document = overlay::load(&bytes)?;
+        let mut targets: Vec<_> = page_content_objects(&document, page)?
+            .objects
+            .into_iter()
+            .filter(|o| o.selector.kind == ContentObjectKind::Text && o.render_mode == Some(3) && under(o.bounds))
+            .collect();
+        drop(document);
+        if targets.is_empty() {
+            break;
+        }
+        // Last first: an earlier run's operators keep their places.
+        targets.sort_by(|a, b| b.selector.forms.len().cmp(&a.selector.forms.len()).then(b.selector.start.cmp(&a.selector.start)));
+        let mut stale = false;
+        for target in targets {
+            match edit_object(&bytes, &target.selector, &ObjectEdit::Delete) {
+                Ok((next, _)) => {
+                    bytes = next;
+                    removed += 1;
+                }
+                Err(_) => stale = true,
+            }
+        }
+        if !stale {
+            break;
+        }
+    }
+    Ok((bytes, removed))
+}
+
 fn upright(input: &[u8], page: u32) -> Result<PageTextLayout, EditorError> {
     let layout = PageTextLayout::from_bytes(input, page as usize)?;
     if layout.rotation % 360 != 0 {

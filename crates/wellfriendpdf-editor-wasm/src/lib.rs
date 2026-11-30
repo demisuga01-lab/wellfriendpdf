@@ -48,9 +48,12 @@ impl PdfEditorSession {
     pub fn new(bytes: &[u8]) -> Result<PdfEditorSession, JsValue> {
         console_error_panic_hook::set_once();
         wellfriendpdf_editor::apply::host_independent();
-        let engine = ContentEngine::open_bytes(bytes.to_vec()).map_err(js_err)?;
+        // Fonts without a Unicode mapping are read from their glyph shapes
+        // (the server replays from the same recognised bytes).
+        let bytes = wellfriendpdf_editor::recognise::with_recognised_text(bytes);
+        let engine = ContentEngine::open_bytes(bytes.clone()).map_err(js_err)?;
         Ok(Self {
-            bytes: bytes.to_vec(),
+            bytes,
             engine,
             cache: RenderDocumentCache::new(),
             fonts: MemoryFonts::new(),
@@ -94,8 +97,27 @@ impl PdfEditorSession {
     }
 
     /// Render a page at `dpi`: `{width, height, data}` with RGBA pixels.
+    /// With `transparent` the page background stays transparent (alpha 0,
+    /// straight alpha), as the CLI's `render --transparent` writes it.
     #[wasm_bindgen(js_name = renderPage)]
-    pub fn render_page(&mut self, page: usize, dpi: u32) -> Result<JsValue, JsValue> {
+    pub fn render_page(&mut self, page: usize, dpi: u32, transparent: Option<bool>) -> Result<JsValue, JsValue> {
+        if transparent == Some(true) {
+            let mut contract = self
+                .engine
+                .default_render_contract_for_page_box(page, dpi, RenderMode::Compat, wellfriendpdf_engine::render::PageBox::Crop)
+                .map_err(js_err)?;
+            contract.background.a = 0;
+            let buffer = self
+                .engine
+                .render_page_with_contract_and_cache(&contract, &CancelToken::none(), &mut self.cache)
+                .map_err(js_err)?;
+            let raw = buffer.to_raw_image_rgba();
+            let result = Object::new();
+            Reflect::set(&result, &"width".into(), &raw.width.into())?;
+            Reflect::set(&result, &"height".into(), &raw.height.into())?;
+            Reflect::set(&result, &"data".into(), &Uint8ClampedArray::from(raw.pixels.as_slice()).into())?;
+            return Ok(result.into());
+        }
         let buffer = self
             .engine
             .render_page_cancellable_with_mode_and_cache(

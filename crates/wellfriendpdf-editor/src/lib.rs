@@ -23,6 +23,7 @@ pub mod ops;
 pub mod overflow;
 pub mod overlay;
 pub mod pages;
+pub mod recognise;
 pub mod regions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
